@@ -102,9 +102,12 @@ FETCH_JS = r"""
         if (text && !m.IsHidden) pages.push({ou: OU, id: 'm' + m.ModuleId, title: m.Title,
           path: trail.join(' / '), text: text.slice(0, 6000), mod: m.LastModifiedDate || ''});
         for (const x of (m.Topics || [])) {
+          // `where` is the module trail by name ("Languages / Chinese / Assessment"): it
+          // says which language group a folder or a document is for, and which module
+          // to read it with.
           rows.push({id: x.TopicId, title: x.Title,
             type: x.TypeIdentifier, item: x.ToolItemId, hidden: !!x.IsHidden, path: here,
-            url: x.Url, mod: x.LastModifiedDate});
+            where: trail.join(' / '), url: x.Url, mod: x.LastModifiedDate});
           const ext = ((x.Url || '').split('?')[0].split('.').pop() || '').toLowerCase();
           if (x.TypeIdentifier === 'File' && /^html?$/.test(ext) && !x.IsHidden) {
             htmlPages.push({id: x.TopicId, title: x.Title, path: trail.concat([x.Title]).join(' / '),
@@ -157,9 +160,22 @@ FETCH_JS = r"""
       body: strip(x.Body && (x.Body.Html || x.Body.Text)).slice(0, 1200)
     })));
   }
+  // When each course started. Brightspace gives no end date; the start is enough to
+  // tell that a quarter's "Week 3" preparation is long over (coursework.older).
+  const starts = {};
+  try {
+    const vers = await g('/d2l/api/versions/');
+    const row = Array.isArray(vers) ? vers.find(v => v.ProductCode === 'lp') : null;
+    const lp = (row && row.LatestVersion) || '1.43';
+    const r = await g(`/d2l/api/lp/${lp}/enrollments/myenrollments/?orgUnitTypeId=3`);
+    for (const i of ((r && r.Items) || []))
+      if (i.OrgUnit && OUS.map(String).includes(String(i.OrgUnit.Id)) && i.Access && i.Access.StartDate)
+        starts[String(i.OrgUnit.Id)] = i.Access.StartDate;
+  } catch (e) { /* only used to tidy up; never worth failing the check for */ }
   return JSON.stringify({
     host: location.host,
     fetched: new Date().toISOString(),
+    starts,
     folders: denied || folders, grades, quizzes, news, skipped, toc, pages, checklists,
     // Brightspace's own "Work To Do": discussions, quizzes, surveys and content with a
     // date, from every course. Folders were all the app read before, and it missed these.
@@ -327,6 +343,9 @@ def _brightspace_tab():
     host = cdp.bs_host()
     course = cdp.home_url()
     tgt = cdp.find(host)
+    if tgt and not cdp.alive(tgt):
+        # a frozen tab answers nothing and the whole check hangs on it until its timeout
+        tgt = cdp.fresh_tab(host, course)
     if not tgt:
         tgt = cdp.find("login.microsoftonline.com") or (cdp.targets() or [None])[0]
         if tgt is None:
@@ -441,7 +460,12 @@ def auto_fields(f, data, names, fallback_ou) -> dict:
     """
     ou = str(f.get("ou") or fallback_ou)
     v = cdp.cfg("course", "api_version", default="1.87")
-    docs = brief_documents(f, (data.get("toc") or {}).get(ou))
+    topics = (data.get("toc") or {}).get(ou) or []
+    docs = brief_documents(f, topics)
+    # Which module the folder is linked from: "Languages / Chinese / Assessment" is the
+    # Chinese group's exam, and a Spanish student must not get it on their list.
+    link = next((t for t in topics if t.get("type") != "File"
+                 and str(t.get("item") or "") == str(f.get("id"))), None)
     resources = [{"title": d["title"],
                   "url": f"{cdp.base_url()}/d2l/le/content/{ou}/viewContent/{d['id']}/View"}
                  for d in docs]
@@ -461,6 +485,7 @@ def auto_fields(f, data, names, fallback_ou) -> dict:
         "source_url": folder_url(dict(f, ou=ou)),
         "source_unit": ou,
         "course": names.get(ou, ""),
+        "where": (link or {}).get("where") or "",
     }
 
 
@@ -701,11 +726,19 @@ def run(dry_run=False, lang="en"):
     added, refreshed = coursework.merge(db, coursework.collect(data, cdp.base_url(), names),
                                         tasks_mod.now())
     result["new_items"] = added
+    offered = coursework.offered_languages(data.get("toc"))
+    if offered:
+        db["languages"] = offered                 # what setup offers to pick from
+    if data.get("starts"):
+        db["course_starts"] = data["starts"]      # coursework.older() reads it
     # The text of every section and page, for the summary service to read
     # (tools/briefs.py → ensure_page_tasks). Kept apart: it is large and changes rarely.
     try:
         tmp = PAGES.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"fetched": tasks_mod.now(), "pages": data.get("pages") or []},
+        # the content tree and the announcements go with them: the documents are read
+        # module by module, and the announcements are read for things to do as well
+        tmp.write_text(json.dumps({"fetched": tasks_mod.now(), "pages": data.get("pages") or [],
+                                   "toc": data.get("toc") or {}, "news": data.get("news") or []},
                                   ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, PAGES)
     except OSError:

@@ -173,6 +173,12 @@ def _teams_tab(wait=45.0):
     def live():
         return next((t for h in HOSTS if (t := cdp.find(h))), None)
     tab = live()
+    if tab:
+        # Seen 30 Nov 2026: two Teams tabs in the minimised window, both frozen, and every
+        # Teams read failed with a timeout. Keep one that answers, close the rest, and
+        # open a fresh one if none does.
+        host = next((h for h in HOSTS if h in (tab.get("url") or "")), HOSTS[0])
+        tab = cdp.fresh_tab(host, TEAMS_URL, wait=wait)
     if not tab:
         cdp.open_tab(TEAMS_URL)
     end = time.time() + wait

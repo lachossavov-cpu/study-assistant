@@ -29,6 +29,8 @@ export interface Env {
   BRIEFS: KVNamespace;
   ANTHROPIC_BASE_URL?: string; // tests point this at a fake API
   DAILY_LIMIT?: string; // new briefs per day, everyone together
+  EXTRACT_PER_IP?: string; // new readings of course content per day from one address
+  EXTRACT_DAILY?: string; // ... everyone together
   PER_IP_LIMIT?: string; // new briefs per day from one address
 }
 
@@ -36,7 +38,10 @@ const MODEL = "claude-opus-5-5";
 const PROMPT_VERSION = "1"; // bump to make every brief be written again
 const MAX_UPLOAD = 15 * 1024 * 1024;
 const MAX_DOCS = 6;
-const UPLOADS_PER_IP = 40;
+// A first full reading of a course sends its PDFs too (assessment forms, schedules,
+// slides), so uploads per computer are far more than the six of one brief.
+const UPLOADS_PER_IP = 300;
+const MAX_EXTRACT_DOCS = 6;
 const API_VERSION = "2026-10-21";
 const ALLOWED_MIME = ["application/pdf", "text/plain"];
 
@@ -77,7 +82,7 @@ export default {
       if (request.method === "POST" && url.pathname === "/upload") return await upload(request, env);
       if (request.method === "POST" && url.pathname === "/brief") return await makeBrief(request, env, ctx);
       if (request.method === "GET" && url.pathname === "/extract") return await getExtract(url, env);
-      if (request.method === "POST" && url.pathname === "/extract") return await makeExtract(request, env);
+      if (request.method === "POST" && url.pathname === "/extract") return await makeExtract(request, env, ctx);
       if (request.method === "GET" && url.pathname === "/health") return json({ ok: true });
       return json({ error: "not found" }, 404);
     } catch (e) {
@@ -301,7 +306,7 @@ const EXTRACT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
-const EXTRACT_SYSTEM = `You read the pages of one university course — or the posts in a student's Teams class channels and group chats — and list what the student has to DO.
+const EXTRACT_SYSTEM = `You read part of one university course — its pages, documents (assessment forms, instructions, schedules, slides) and announcements — or the posts in a student's Teams class channels and group chats, and list what the student has to DO.
 
 Write in English, whatever language the pages are in.
 
@@ -325,27 +330,42 @@ async function getExtract(url: URL, env: Env): Promise<Response> {
   return hit ? new Response(hit, { headers: { "content-type": "application/json" } }) : json({ error: "none" }, 404);
 }
 
-async function makeExtract(request: Request, env: Env): Promise<Response> {
+async function makeExtract(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (Number(request.headers.get("content-length") || "0") > MAX_EXTRACT_BYTES) {
     return json({ error: "too large" }, 413);
   }
   const body = (await request.json().catch(() => null)) as
     | { key?: string; course?: string; today?: string; known?: string[]; note?: string;
-        pages?: { title?: string; path?: string; text?: string }[] }
+        pages?: { title?: string; path?: string; text?: string }[]; tickets?: Ticket[] }
     | null;
   const key = body?.key || "";
   const pages = Array.isArray(body?.pages) ? body!.pages!.slice(0, 200) : [];
-  if (!KEY_RE.test(key) || !pages.length) return json({ error: "key and pages needed" }, 400);
+  const tickets = Array.isArray(body?.tickets) ? body!.tickets!.slice(0, MAX_EXTRACT_DOCS + 1) : [];
+  if (!KEY_RE.test(key) || !(pages.length || tickets.length)) return json({ error: "key and pages needed" }, 400);
+  if (tickets.length > MAX_EXTRACT_DOCS) return json({ error: `at most ${MAX_EXTRACT_DOCS} documents` }, 400);
 
   const cacheKey = `extract:${EXTRACT_VERSION}:${key}`;
   const cached = await env.BRIEFS.get(cacheKey);
-  if (cached) return new Response(cached, { headers: { "content-type": "application/json" } });
+  if (cached) {
+    if (tickets.length) ctx.waitUntil(deleteTickets(env, tickets));
+    return new Response(cached, { headers: { "content-type": "application/json" } });
+  }
+  const files: { id: string; name: string }[] = [];
+  for (const t of tickets) {
+    const id = await verify(env, String(t.ticket || ""));
+    if (!id) return json({ error: "bad ticket" }, 403);
+    files.push({ id, name: String(t.name || "document").slice(0, 120) });
+  }
 
+  // Its own counters: a course is read in many small parts (one per module), so this
+  // runs far more often than the one brief per assignment.
   const ip = await ipKey(request);
-  if (!(await allow(env, `gen:${ip}`, Number(env.PER_IP_LIMIT || 15)))) {
+  if (!(await allow(env, `ext:${ip}`, Number(env.EXTRACT_PER_IP || 150)))) {
+    if (tickets.length) ctx.waitUntil(deleteTickets(env, tickets));
     return json({ error: "daily limit for this computer reached" }, 429);
   }
-  if (!(await allow(env, "gen:all", Number(env.DAILY_LIMIT || 60)))) {
+  if (!(await allow(env, "ext:all", Number(env.EXTRACT_DAILY || 1000)))) {
+    if (tickets.length) ctx.waitUntil(deleteTickets(env, tickets));
     return json({ error: "daily limit reached, try tomorrow" }, 429);
   }
 
@@ -368,26 +388,54 @@ async function makeExtract(request: Request, env: Env): Promise<Response> {
     },
     messages: [{
       role: "user" as const,
-      content: `Today is ${today}. Course: ${course}\n`
-        + (note ? `About the student: ${note}\n` : "")
-        + `\nKnown items (already tracked, leave out):\n`
-        + (known.length ? known.map((k) => `- ${k}`).join("\n") : "(none)")
-        + `\n\nThe course pages:\n\n${text}`,
+      content: [
+        ...files.map((f) => ({
+          type: "document" as const,
+          source: { type: "file" as const, file_id: f.id },
+          title: f.name,
+        })),
+        {
+          type: "text" as const,
+          text: `Today is ${today}. Course: ${course}\n`
+            + (note ? `About the student: ${note}\n` : "")
+            + `\nKnown items (already tracked, leave out):\n`
+            + (known.length ? known.map((k) => `- ${k}`).join("\n") : "(none)")
+            + (files.length ? `\n\nThe attached documents are part of this course too.` : "")
+            + (text ? `\n\nThe course pages:\n\n${text}` : ""),
+        },
+      ],
     }],
   };
   const client = anthropic(env);
   let res;
   try {
-    try {
-      res = await client.beta.messages.create({ ...params, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" });
-    } catch (e) {
-      if (e instanceof Anthropic.BadRequestError && /fallback/i.test(e.message)) res = await client.beta.messages.create(params);
-      else throw e;
+    // A broken PDF ("The PDF specified was not valid") used to fail the whole part, and
+    // the good documents next to it were never read. Drop exactly that one and go on.
+    for (let tries = 0; ; tries++) {
+      try {
+        try {
+          res = await client.beta.messages.create({ ...params, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" });
+        } catch (e) {
+          if (e instanceof Anthropic.BadRequestError && /fallback/i.test(e.message)) res = await client.beta.messages.create(params);
+          else throw e;
+        }
+        break;
+      } catch (e) {
+        const bad = e instanceof Anthropic.BadRequestError
+          ? /content\.(\d+)\.pdf[^"]*not valid/i.exec(e.message) : null;
+        const blocks = params.messages[0].content as { type: string }[];
+        const at = bad ? Number(bad[1]) : -1;
+        if (!bad || tries >= MAX_EXTRACT_DOCS || blocks[at]?.type !== "document") throw e;
+        blocks.splice(at, 1);
+        if (!blocks.some((b) => b.type === "document") && !text) throw e;
+      }
     }
   } catch (e) {
     console.error("extract", e);
+    if (tickets.length) ctx.waitUntil(deleteTickets(env, tickets));
     return json({ error: "could not read the pages" }, 502);
   }
+  if (tickets.length) ctx.waitUntil(deleteTickets(env, tickets));
   if (res.stop_reason === "refusal") return json({ error: "refused" }, 422);
   const block = res.content.find((b) => b.type === "text");
   if (!block || block.type !== "text") return json({ error: "no answer" }, 502);

@@ -1376,6 +1376,8 @@ def test_multi_course():
                 self.wfile.write(b)
 
             def do_GET(self):
+                if self.path == "/health":
+                    return self.send(200, {"ok": True})
                 return self.send(404, {"error": "none"})
 
             def do_POST(self):
@@ -1444,6 +1446,8 @@ def test_multi_course():
                 self.wfile.write(b)
 
             def do_GET(self):
+                if self.path == "/health":
+                    return self.send(200, {"ok": True})
                 return self.send(404, {"error": "none"})
 
             def do_POST(self):
@@ -1511,6 +1515,253 @@ def test_multi_course():
         assert "force=teams_now" in src, "briefs.run не предава натискането"
         return "без натискане — чака; с Репорт — чете веднага"
     check("Репорт чете Teams чатовете веднага, не по часовника", report_reads_chats_now)
+
+    def sample_course():
+        from datetime import datetime, timedelta
+        recent = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%dT09:00:00.000Z")
+        old = (datetime.now() - timedelta(days=200)).strftime("%Y-%m-%dT09:00:00.000Z")
+        row = lambda i, t, where, ext, mod="2026-11-01": {
+            "id": i, "title": t, "type": "File", "item": None, "hidden": False, "path": [1, 2],
+            "where": where, "url": f"/content/enforced/7/{t}.{ext}", "mod": mod}
+        return {
+            "toc": {"7": [row(11, "Oral exam AB and content Q2", "Languages / Spanish / Assessment", "docx"),
+                          row(12, "Chinese City Profile - Instructions", "Languages / Chinese / Assessment", "docx"),
+                          row(13, "Assessment Instruction EFM Block I", "Block I / Assessment", "pdf"),
+                          row(14, "Lecture video", "Block I / Assessment", "mp4"),
+                          dict(row(15, "Hidden draft", "Block I / Assessment", "docx"), hidden=True)]},
+            "pages": [{"ou": "7", "id": "t21", "title": "Hand-in rules", "path": "Block I / Assessment / Hand-in rules",
+                       "text": "Hand in the report before 7 December, 09:00.", "mod": "2026-11-02"}],
+            "news": [{"ou": "7", "id": 31, "title": "Class 6 BCom Cancelled", "start": recent, "body": "No class on Monday."},
+                     {"ou": "7", "id": 32, "title": "Welcome back", "start": old, "body": "Old news."}],
+        }
+
+    def course_parts():
+        """Курсът се чете на части: модулите с документите им и съобщенията; чуждата
+        езикова група изобщо не се сваля; ключът не зависи от това кой пита."""
+        c = sample_course()
+        spanish = briefs.content_units(c, "Spanish")
+        names = sorted({u["name"] for u in spanish})
+        eq(names, ["Announcements", "Block I / Assessment", "Languages / Spanish"], "части: ")
+        titles = [it["title"] for u in spanish for it in u["items"]]
+        assert "Chinese City Profile - Instructions" not in titles, "чуждият език се сваля"
+        assert "Lecture video" not in titles and "Hidden draft" not in titles, titles
+        assert "Welcome back" not in titles and "Class 6 BCom Cancelled" in titles, "съобщенията"
+        everyone = {u["name"]: u["key"] for u in briefs.content_units(c, "")}
+        mine = {u["name"]: u["key"] for u in spanish}
+        eq(mine["Block I / Assessment"], everyone["Block I / Assessment"], "ключ според езика: ")
+        c["toc"]["7"][2]["mod"] = "2026-11-20"           # сменен документ
+        moved = {u["name"]: u["key"] for u in briefs.content_units(c, "Spanish")}
+        assert moved["Block I / Assessment"] != mine["Block I / Assessment"], "сменен документ, същия ключ"
+        eq(moved["Languages / Spanish"], mine["Languages / Spanish"], "несвързана част: ")
+        return f"{len(spanish)} части; китайското не се сваля; ключът е общ за целия курс"
+    check("курсът се чете по модули, с документите и съобщенията", course_parts)
+
+    def documents_to_text():
+        import io
+        import zipfile
+
+        def office(name, xml):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w") as z:
+                z.writestr(name, xml)
+            return b.getvalue()
+        docx = office("word/document.xml", "<w:p><w:t>Oral exam on 14 December</w:t></w:p>")
+        xlsx = office("xl/sharedStrings.xml", "<sst><si><t>Week 3</t></si><si><t>Deadline 5 Dec</t></si></sst>")
+        eq(briefs.doc_payload({"ext": "docx"}, ("a.docx", docx, "")), ("text", "Oral exam on 14 December"))
+        eq(briefs.doc_payload({"ext": "xlsx"}, ("a.xlsx", xlsx, ""))[1], "Week 3\nDeadline 5 Dec")
+        small = b"%PDF-1.4 " + b"/Type /Page " * 3 + b"/Type /Pages"
+        eq(briefs.doc_payload({"ext": "pdf"}, ("a", small, ""))[0], "pdf")
+        huge = b"%PDF-1.4 " + b"/Type /Page " * (briefs.PDF_MAX_PAGES + 1)
+        eq(briefs.doc_payload({"ext": "pdf"}, ("a.pdf", huge, "")), None, "дълъг PDF: ")
+        eq(briefs.doc_payload({"ext": "docx"}, None), None)
+        return "Word и Excel стават текст, PDF отива като документ, огромният се пропуска"
+    check("документите се превръщат в нещо за четене", documents_to_text)
+
+    def parts_against_fake_service():
+        import http.server as hs
+        got = {"posts": [], "uploads": 0, "locked_at_post": []}
+        lock = threading.Lock()
+        stored_key = {}
+
+        class Svc(hs.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def send(self, code, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    return self.send(200, {"ok": True})
+                if self.path.endswith(stored_key.get("k", "-")):
+                    return self.send(200, {"tasks": [{"title": "Prepare for the BCom session", "due": "",
+                                                      "summary": "s", "steps": [], "source": "Class 6"}]})
+                return self.send(404, {"error": "none"})
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["content-length"]))
+                if self.path == "/upload":
+                    got["uploads"] += 1
+                    return self.send(200, {"ticket": "t" * 64})
+                got["locked_at_post"].append(lock.locked())
+                j = json.loads(body)
+                got["posts"].append(j)
+                if any("Oral exam" in (p.get("text") or "") for p in j["pages"]):
+                    return self.send(200, {"tasks": [{"title": "Spanish oral exam", "due": "2026-12-14",
+                                                      "summary": "Oral exam.", "steps": [], "source": "Oral exam AB"}]})
+                return self.send(200, {"tasks": [
+                    {"title": "Hand in the Block I report", "due": "2026-12-07T09:00", "summary": "x", "steps": [],
+                     "source": "Hand-in rules"},
+                    {"title": "Hand in Block I report", "due": "", "summary": "same thing twice", "steps": [],
+                     "source": "Assessment Instruction"}]})
+
+        srv = hs.ThreadingHTTPServer(("127.0.0.1", 0), Svc)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        c = sample_course()
+        import coursework
+        keep = (coursework.my_language, briefs.cdp.courses, briefs._empty_path)
+        coursework.my_language = lambda: "Spanish"
+        briefs.cdp.courses = lambda: [{"org_unit_id": "7", "name": "EFM"}]
+        briefs._empty_path = lambda: TMP / "parts_empty.json"
+        (TMP / "parts_empty.json").unlink(missing_ok=True)
+        news_key = next(u["key"] for u in briefs.content_units(c, "Spanish") if u["name"] == "Announcements")
+        stored_key["k"] = news_key
+        fetched = []
+
+        def fake_fetch(docs):
+            assert lock.locked(), "документите се свалят без ключа на браузъра"
+            fetched.extend(d["title"] for d in docs)
+            out = []
+            for d in docs:
+                if "Oral" in d["title"]:
+                    import io
+                    import zipfile
+                    b = io.BytesIO()
+                    with zipfile.ZipFile(b, "w") as z:
+                        z.writestr("word/document.xml", "<w:p><w:t>Oral exam AB on 14 December</w:t></w:p>")
+                    out.append(("Oral.docx", b.getvalue(), ""))
+                else:
+                    out.append(("Instr.pdf", b"%PDF-1.4 /Type /Page ", "application/pdf"))
+            return out
+        try:
+            tasks, rep = briefs.page_tasks_for({"tasks": []}, base=base, today="2026-11-30", course=c,
+                                               fetch_docs=fake_fetch, lock=lock)
+        finally:
+            coursework.my_language, briefs.cdp.courses, briefs._empty_path = keep
+            srv.shutdown()
+        titles = sorted(t["title"] for t in tasks)
+        eq(titles, ["Hand in the Block I report", "Prepare for the BCom session", "Spanish oral exam"], "задачи: ")
+        assert "Chinese City Profile - Instructions" not in fetched, fetched
+        eq(rep["cached"], 1, "от склада: ")
+        eq(rep["new"], 2, "нови четения: ")
+        eq(got["uploads"], 1, "PDF качвания: ")
+        eq(got["locked_at_post"], [False, False], "Opus се чака с държан браузър: ")
+        news_task = next(t for t in tasks if t["title"].startswith("Prepare"))
+        eq(news_task["type"], "from announcement")
+        return "съобщението от склада, документите прочетени, двойното слято, браузърът свободен докато се чака"
+    check("частите на курса се четат срещу фалшива услуга", parts_against_fake_service)
+
+    def failed_download_is_not_empty():
+        """Изтекла сесия: нищо не се сваля. Частта НЕ бива да се запомни като празна —
+        30 ноември 33 части се отбелязаха „празни" завинаги точно така."""
+        import coursework
+        c = sample_course()
+        keep = (coursework.my_language, briefs.cdp.courses, briefs._empty_path, briefs._req)
+        coursework.my_language = lambda: "Spanish"
+        briefs.cdp.courses = lambda: [{"org_unit_id": "7", "name": "EFM"}]
+        briefs._empty_path = lambda: TMP / "parts_empty_dl.json"
+        (TMP / "parts_empty_dl.json").unlink(missing_ok=True)
+        posts = []
+
+        def fake_req(url, data=None, headers=None, method=None):
+            if url.endswith("/health"):
+                return 200, {"ok": True}
+            if method == "POST":
+                posts.append(json.loads(data))
+                return 200, {"tasks": []}
+            return 404, {}
+        briefs._req = fake_req
+        try:
+            _, rep = briefs.page_tasks_for({"tasks": []}, base="http://svc", today="2026-11-30", course=c,
+                                           fetch_docs=lambda docs: [None] * len(docs))
+            empty = json.loads((TMP / "parts_empty_dl.json").read_text(encoding="utf-8"))
+        finally:
+            coursework.my_language, briefs.cdp.courses, briefs._empty_path, briefs._req = keep
+        with_docs = [u for u in briefs.content_units(c, "Spanish") if any(it.get("ext") for it in u["items"])]
+        eq(empty, [], "запомнени като празни: ")
+        sent = {p["key"] for p in posts}
+        assert not sent & {u["key"] for u in with_docs}, "непълно четене се изпрати"
+        assert rep["left"] >= len(with_docs), rep
+        assert any("sign-in" in f["why"] for f in rep["failed"]), rep["failed"]
+        return f"{len(with_docs)} части чакат следващата проверка; нищо непълно не е изпратено"
+    check("неуспешно сваляне не прави частта „празна\"", failed_download_is_not_empty)
+
+    def offered_and_mine():
+        import coursework
+        eq(coursework.offered_languages(sample_course()["toc"]), ["Chinese", "Spanish"])
+        eq(coursework.offered_languages({"1": [{"where": "Languages taster sessions / Spanish"}]}), [])
+        keep = coursework.my_language
+        coursework.my_language = lambda: "Spanish"
+        try:
+            import brief as brief_mod
+            db = {"tasks": [
+                {"id": "a", "title": "Infographic Chinese City Profile - Opportunity 1", "status": "todo",
+                 "due": "2027-01-11T08:30", "where": "Languages / Chinese / Assessment"},
+                {"id": "b", "title": "Language choice video - RESIT", "status": "todo",
+                 "due": "2026-11-02T08:00", "resit_covered": "Language choice video"},
+                {"id": "c", "title": "Spanish Sit Oral Assessment", "status": "todo", "due": "2026-12-14T23:59"}]}
+            live = [t["id"] for t in brief_mod.live(db)]
+            n = brief_mod.numbers(db)
+        finally:
+            coursework.my_language = keep
+        eq(live, ["b", "c"], "чуждата езикова група: ")
+        eq(len(n["overdue"]), 0, "поправката на предадено като просрочено: ")
+        eq(n["ranked"][0]["id"], "c", "репортът започва с: ")
+        return "езиците идват от Brightspace; китайското не е твое; поправката не води репорта"
+    check("езиковите групи от Brightspace; чуждото и поправките не се броят", offered_and_mine)
+
+    def older_by_year_and_quarter():
+        """Папка от 2019/20 и подготовка за „Week 3" на минало тримесечие отиват в Older;
+        нищо със срок и нищо от текущия курс не се пипа."""
+        import coursework
+        from datetime import datetime
+        now = datetime(2026, 11, 30)
+        st = {"1": "2026-08-17T00:00:00.000Z", "2": "2026-10-26T00:00:00.000Z"}
+        old = [{"title": "1920. IR 1 hand in"}, {"title": "21/22 Q4-Q1 Thesis Opp1"},
+               {"title": "Oral Defenses June 2021"},
+               {"title": "Prepare for Finance week 3", "where": "Exploring / Week 3", "source_unit": "1"}]
+        keep = [{"title": "2627 YouTube instruction videos"}, {"title": "Report 25/26 resit"},
+                {"title": "Prepare Finance", "where": "Block I / Week 2", "source_unit": "2"},
+                {"title": "Week 3 with a date", "where": "Exploring / Week 3", "source_unit": "1",
+                 "due": "2026-12-20T10:00"},
+                {"title": "Prepare for week 3", "where": "Exploring / Week 3", "source_unit": "9"}]
+        for t in old:
+            assert coursework.older(t, st, now), f"не е Older: {t['title']}"
+        for t in keep:
+            assert not coursework.older(t, st, now), f"скрито без нужда: {t['title']}"
+        return "стара учебна година и минало тримесечие → Older; останалото стои"
+    check("старото отива в свитата група Older по механично правило", older_by_year_and_quarter)
+
+    def prune_only_after_full_reading():
+        db = {"tasks": [
+            {"id": "a", "title": "Spanish Sit Oral Assessment", "source_key": "page:7:spanish-sit-oral", "status": "todo"},
+            {"id": "b", "title": "Mine now", "source_key": "page:7:mine", "status": "doing"},
+            {"id": "c", "title": "With a note", "source_key": "page:7:noted", "status": "todo", "notes": "ask Paula"},
+            {"id": "d", "title": "Group Report - Sit", "status": "todo"}]}
+        fresh = [{"source_key": "page:7:spanish-sit-oral-chapters"}]
+        partial = briefs.prune_course_tasks(json.loads(json.dumps(db)), fresh, {"parts": 9, "left": 2, "failed": []})
+        eq(partial, [], "при непълно четене: ")
+        gone = briefs.prune_course_tasks(db, fresh, {"parts": 9, "left": 0, "failed": []})
+        eq(gone, ["Spanish Sit Oral Assessment"], "махнати: ")
+        eq(sorted(t["id"] for t in db["tasks"]), ["b", "c", "d"], "останали: ")
+        return "старото заглавие изчезва; пипнатото и ръчното остават; непълно четене не маха нищо"
+    check("остарели задачи от четенето се махат само след пълно четене", prune_only_after_full_reading)
 
 
 def test_server(proc, network):
@@ -2483,7 +2734,7 @@ def test_server(proc, network):
                 f"This is sentence number {i} of a long answer that is stopped part way." for i in range(60))
             _, j, _ = req("/api/speak", "POST", {"text": txt})
             key = j["url"].rsplit("/", 1)[-1]
-            conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+            conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=90)   # a refusal spell delays the first piece
             conn.request("GET", j["url"])
             r = conn.getresponse()
             first = r.read(800)            # вземи малко и затвори

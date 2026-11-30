@@ -67,8 +67,9 @@ FIRST RUN
 GOOD TO KNOW
   - Your tasks, courses, timetable and notes stay on your computer.
     What leaves it: the text being read aloud (to Microsoft's voice service);
-    each assignment's documents and the course pages, which go to the app's
-    summary service and to Anthropic (Claude) to write the summary and steps;
+    your courses' pages, documents and announcements, which go to the app's
+    summary service and to Anthropic (Claude) to find what you have to do and
+    write the summary and steps;
     and, if you switch Teams on, the posts in your class channels and named
     group chats (never 1:1 chats, never anyone's name), to find homework and
     announcements. To switch summaries off, set

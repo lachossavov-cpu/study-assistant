@@ -157,6 +157,47 @@ def open_tab(url):
     return None
 
 
+def alive(target, timeout=6.0) -> bool:
+    """Does this tab still run scripts? A frozen one never answers — not even "1" —
+    and every call into it hangs until its timeout."""
+    try:
+        return evaluate(target, "1", timeout=timeout) == 1
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def fresh_tab(host_substr, url, wait=45.0):
+    """A responsive tab on `host_substr`: the one that is open if it answers, else a new
+    one. Frozen and duplicate tabs are closed — bringing one to the front would wake it,
+    but also pull the minimised window up in the person's face."""
+    import time                                                  # noqa: PLC0415
+    tabs = [t for t in targets() if t.get("type") == "page" and host_substr in (t.get("url") or "")]
+    keep, dead = None, []
+    for t in tabs:
+        if keep is None and alive(t):
+            keep = t
+        else:
+            dead.append(t)
+    if keep is None:
+        # open the new one BEFORE closing the frozen ones: a window left with no tab
+        # closes, and Chrome with no window exits and takes the session with it
+        new = open_tab(url) or {}
+        end = time.time() + wait
+        while time.time() < end and keep is None:
+            for t in targets():
+                if (t.get("type") == "page" and t["id"] not in {d["id"] for d in dead}
+                        and host_substr in (t.get("url") or "") and alive(t, timeout=4)):
+                    keep = t
+                    break
+            else:
+                time.sleep(1.5)
+        if keep is None and new.get("id"):
+            keep = next((t for t in targets() if t["id"] == new["id"]), None)
+    for t in dead:
+        close_tab(t["id"])
+    return keep
+
+
 def close_tab(target_id):
     try:
         _get(f"/json/close/{target_id}", timeout=3)
@@ -187,7 +228,14 @@ def launch(headless=True, url="about:blank") -> bool:
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-popup-blocking",
+        # The window sits minimised all day, and Chrome freezes tabs it thinks nobody is
+        # looking at: seen 30 Nov 2026, both Teams tabs stopped answering at all and the
+        # Teams check failed every time. These keep background tabs running; alive()
+        # below replaces a tab that froze anyway.
         "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
     ]
     if headless:
         args.append("--headless=new")

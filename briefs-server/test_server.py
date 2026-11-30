@@ -85,11 +85,17 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/v1/messages"):
             req = json.loads(raw)
             Fake.messages.append({"path": self.path, "body": req, "beta": self.headers.get("anthropic-beta")})
+            if Fake.mode == "bad_pdf":
+                blocks = req["messages"][0]["content"]
+                for i, b in enumerate(blocks):
+                    if b.get("type") == "document" and b.get("title") == "Broken scan":
+                        return self._send(400, {"type": "error", "error": {"type": "invalid_request_error",
+                                          "message": f"messages.0.content.{i}.pdf.source.base64.data: The PDF specified was not valid."}})
             if Fake.mode == "reject_fallback" and "fallbacks" in req:
                 return self._send(400, {"type": "error", "error": {"type": "invalid_request_error",
                                                                     "message": "fallbacks: not supported here"}})
             stop = "refusal" if Fake.mode == "refuse" else "end_turn"
-            answer = EXTRACT if str(req.get("system", "")).startswith("You read the pages") else BRIEF
+            answer = EXTRACT if str(req.get("system", "")).startswith("You read part of one university course") else BRIEF
             return self._send(200, {"id": "msg_1", "type": "message", "role": "assistant", "model": req["model"],
                                     "content": [{"type": "text", "text": json.dumps(answer)}],
                                     "stop_reason": stop, "stop_sequence": None,
@@ -141,7 +147,7 @@ def main():
     shutil.rmtree(work, ignore_errors=True)
     (HERE / ".dev.vars").write_text(
         f"ANTHROPIC_API_KEY=test-key\nTICKET_SECRET=test-secret\n"
-        f"ANTHROPIC_BASE_URL=http://127.0.0.1:{api_port}\nPER_IP_LIMIT=5\nDAILY_LIMIT=50\n", encoding="utf-8")
+        f"ANTHROPIC_BASE_URL=http://127.0.0.1:{api_port}\nPER_IP_LIMIT=3\nDAILY_LIMIT=50\nEXTRACT_PER_IP=4\nEXTRACT_DAILY=50\n", encoding="utf-8")
     log = open(HERE / ".test-wrangler.log", "w", encoding="utf-8")
     wr = subprocess.Popen(["npx.cmd", "wrangler", "dev", "--port", str(worker_port), "--ip", "127.0.0.1",
                            "--persist-to", str(work), "--show-interactive-dev-session=false"],
@@ -228,7 +234,8 @@ def main():
         check("...steps one line each", j["tasks"][0]["steps"] == ["Open Osiris", "Register for the resit"], j["tasks"][0])
         check("...a date not in YYYY-MM-DD form is dropped, not guessed", j["tasks"][1]["due"] == "", j["tasks"][1])
         m = Fake.messages[-1]["body"]
-        check("...known items are passed so they are not repeated", "Group Report - Sit" in m["messages"][0]["content"])
+        said = " ".join(b.get("text", "") for b in m["messages"][0]["content"])
+        check("...known items are passed so they are not repeated", "Group Report - Sit" in said)
         s, j = call(base, "/extract", "POST", json.dumps(pages).encode(), {"content-type": "application/json"})
         s2, _ = call(base, f"/extract?key={'e' * 64}")
         check("...stored once, never paid for twice", len(Fake.messages) == before + 1 and s == 200 and s2 == 200,
@@ -239,8 +246,40 @@ def main():
                             "text": "[2026-11-27] Book your oral exam slot by Friday."}]}
         s, j = call(base, "/extract", "POST", json.dumps(chats).encode(), {"content-type": "application/json"})
         m = Fake.messages[-1]["body"]
+        said = " ".join(b.get("text", "") for b in m["messages"][0]["content"])
         check("...the note about the student (language class) reaches the reading",
-              s == 200 and "About the student: The student takes Spanish" in m["messages"][0]["content"], (s, j))
+              s == 200 and "About the student: The student takes Spanish" in said, (s, j))
+        # documents: a PDF goes up as a ticket and is read as a document block
+        body, ct = multipart("Oral exam.pdf", b"%PDF-1.4 oral exam on 14 December", "application/pdf")
+        _, upx = call(base, "/upload", "POST", body, {"content-type": ct})
+        docs = {"key": "1" * 64, "course": "EFM", "today": "2026-11-30", "known": [],
+                "pages": [], "tickets": [{"ticket": upx["ticket"], "name": "Oral exam AB and content Q2"}]}
+        s, j = call(base, "/extract", "POST", json.dumps(docs).encode(), {"content-type": "application/json"})
+        m = Fake.messages[-1]["body"]
+        blocks = m["messages"][0]["content"]
+        check("course documents (PDF) are read as documents, with no pages needed",
+              s == 200 and blocks[0]["type"] == "document" and blocks[0]["title"] == "Oral exam AB and content Q2",
+              (s, j, [b.get("type") for b in blocks]))
+        s, j = call(base, "/extract", "POST", json.dumps(dict(docs, tickets=[{"ticket": "f" * 64}], key="2" * 64)).encode(),
+                    {"content-type": "application/json"})
+        check("...a forged ticket is refused", s == 403, (s, j))
+        Fake.mode = "bad_pdf"
+        _, upa = call(base, "/upload", "POST", *(lambda b, c: (b, {"content-type": c}))(*multipart("a.pdf", b"%PDF-1.4 broken", "application/pdf")))
+        _, upb = call(base, "/upload", "POST", *(lambda b, c: (b, {"content-type": c}))(*multipart("b.pdf", b"%PDF-1.4 fine", "application/pdf")))
+        before = len(Fake.messages)
+        s, j = call(base, "/extract", "POST", json.dumps({"key": "4" * 64, "course": "EFM", "pages": [],
+                    "tickets": [{"ticket": upa["ticket"], "name": "Broken scan"},
+                                {"ticket": upb["ticket"], "name": "Assessment form"}]}).encode(),
+                    {"content-type": "application/json"})
+        last = Fake.messages[-1]["body"]["messages"][0]["content"]
+        check("...a broken PDF is dropped and the rest is still read",
+              s == 200 and len(Fake.messages) == before + 2
+              and [b.get("title") for b in last if b["type"] == "document"] == ["Assessment form"],
+              (s, j, len(Fake.messages) - before))
+        Fake.mode = "ok"
+        s, j = call(base, "/extract", "POST", json.dumps({"key": "3" * 64, "course": "x", "pages": [
+            {"title": "t", "text": "Hand in the essay by 2 December."}]}).encode(), {"content-type": "application/json"})
+        check("...readings have their own daily cap, apart from briefs", s == 429, (s, j))
         _, up4 = call(base, "/upload", "POST", *(lambda b, c: (b, {"content-type": c}))(*multipart("d.txt", b"four", "text/plain")))
         s, j = call(base, "/brief", "POST", json.dumps({"key": "d" * 64, "title": "Four",
                     "tickets": [{"ticket": up4["ticket"]}]}).encode(), {"content-type": "application/json"})

@@ -60,20 +60,112 @@ LANGUAGES = {
 }
 
 
+def offered_languages(toc):
+    """The language classes the school actually runs, read from the course content:
+    every "Languages / <name> / ..." module. On Avans: Chinese, French, German, Spanish.
+    "Languages taster sessions" is a sampler for everyone, not a class of its own."""
+    found = set()
+    for rows in (toc or {}).values():
+        for r in rows or []:
+            parts = [p.strip() for p in str(r.get("where") or "").split(" / ")]
+            for i, seg in enumerate(parts[:-1]):
+                if re.fullmatch(r"(foreign )?languages?", seg, re.I) and parts[i + 1]:
+                    found.add(parts[i + 1][:40])
+    return sorted(found)
+
+
+_OFFERED = {"mtime": None, "names": []}
+# Before the first check there is nothing read yet: offer what Avans runs, not every
+# language the filter happens to know (Dutch, Italian, … are not classes there).
+FIRST_OFFER = ("Chinese", "French", "German", "Spanish")
+
+
+def school_languages():
+    """What setup offers: the classes found in Brightspace at the last check, or — before
+    the first check — the built-in list."""
+    import paths                                         # noqa: PLC0415
+    f = paths.HOME / "data" / "tasks.json"
+    try:
+        m = f.stat().st_mtime
+        if m != _OFFERED["mtime"]:
+            import json                                  # noqa: PLC0415
+            _OFFERED.update(mtime=m, names=json.loads(f.read_text(encoding="utf-8")).get("languages") or [])
+    except (OSError, ValueError):
+        pass
+    return list(_OFFERED["names"]) or list(FIRST_OFFER)
+
+
+def _patterns():
+    """The built-in words for each language, plus a plain name match for any class the
+    school runs that the list does not know."""
+    pats = dict(LANGUAGES)
+    for name in _OFFERED["names"]:
+        if name not in pats:
+            pats[name] = (re.escape(name), r"(?!x)x")
+    return pats
+
+
 def my_language():
     """What the student picked in setup, or "" — then nothing is filtered."""
     import paths                                         # noqa: PLC0415
     lang = ((paths.read_config() or {}).get("profile") or {}).get("language") or ""
-    return lang if lang in LANGUAGES else ""
+    return lang if lang in LANGUAGES or lang in school_languages() else ""
 
 
 def languages_in(title, path=""):
     """The foreign languages a title (by its words or a name) or a path (by name) is about."""
     found = set()
-    for lang, (names, words) in LANGUAGES.items():
+    for lang, (names, words) in _patterns().items():
         if re.search(names, f"{title} {path}", re.I) or re.search(words, title or "", re.I):
             found.add(lang)
     return found
+
+
+def for_me(t, mine=None):
+    """Is this task the student's own — i.e. not another language group's? A folder knows
+    the module it is linked from (`where`); every task has its title."""
+    return not for_other_language(t.get("title") or "", t.get("where") or "", mine)
+
+
+def covered(t, starts=None, now=None):
+    """Collapsed away on the dashboard: a resit of something already handed in, or
+    homework long past. Real, but not "overdue" in the sense of something to do now."""
+    return bool(t.get("resit_covered") or t.get("old_homework") or older(t, starts, now))
+
+
+# "1920. IR 1 hand in", "21/22 Q4-Q1 Thesis Opp1", "Oral Defenses June 2021"
+_ACADEMIC = re.compile(r"(?<!\d)(\d{2})\s?[/-]?\s?(\d{2})(?!\d)")
+_YEAR = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
+QUARTER_WEEKS = 11          # an Avans quarter is 10 weeks; one more for its exams
+
+
+def older(t, starts=None, now=None):
+    """Plainly from an earlier time, with nothing to say it still matters:
+      * a title naming a school year two or more years back (a 2019/20 hand-in folder);
+      * undated "Week N" / "Day N" preparation from a course that started more than a
+        quarter ago — that week has been and gone.
+    Never anything with a date of its own: a dated task is judged by its date."""
+    from datetime import datetime                        # noqa: PLC0415
+    now = now or datetime.now()
+    this_year = now.year if now.month >= 8 else now.year - 1        # school year starts in August
+    title = t.get("title") or ""
+    for a, b in _ACADEMIC.findall(title):
+        a, b = int(a), int(b)
+        if b == (a + 1) % 100 and 2000 + a <= this_year - 2:
+            return True
+    if not _ACADEMIC.search(title) and any(int(y) <= this_year - 2 for y in _YEAR.findall(title)):
+        return True
+    if t.get("due"):
+        return False
+    where = t.get("where") or ""
+    if not re.search(r"\b(week|day|dag|semana)\s*\d+\b", where, re.I):
+        return False
+    start = (starts or {}).get(str(t.get("source_unit") or ""))
+    try:
+        began = datetime.fromisoformat(str(start).replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return False
+    return (now - began).days > QUARTER_WEEKS * 7
 
 
 def for_other_language(title, path="", mine=None):

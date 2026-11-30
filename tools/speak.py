@@ -101,7 +101,7 @@ PIECE = 300          # characters per piece synthesised on its own
 PARALLEL = 3         # pieces synthesised at the same time
 # Measured 30 Nov 2026: the service refused the same sentence for about a minute, then
 # took it. Three quick retries (0.8 s, 1.6 s) gave up inside that window.
-RETRIES = 4
+RETRIES = 5
 
 # a piece with nothing to say ("." or "—") makes the voice service answer "no audio"
 _SPEAKABLE = re.compile(r"\w")
@@ -153,12 +153,17 @@ async def _piece(part, voice, rate, volume, pitch, sem, state=None):
             except (edge_tts.exceptions.NoAudioReceived, asyncio.TimeoutError):
                 if attempt == RETRIES - 1:
                     raise
-                if fallback_voice(v) != v:
+                if v != fallback_voice(voice):
                     import time                          # noqa: PLC0415
                     _REFUSED_AT[voice] = time.monotonic()
-                    state["voice"] = fallback_voice(v)       # straight away, no wait
-                    continue
-                await asyncio.sleep(2 ** attempt)          # 1, 2, 4 s
+                    state["voice"] = fallback_voice(voice)   # straight away, no wait
+                    if attempt == 0:
+                        continue
+                elif fallback_voice(voice) != voice:
+                    # The plain voice refuses in spells too (seen: three in a row, then
+                    # fine). Go back and forth between the two rather than wait on one.
+                    state["voice"] = voice
+                await asyncio.sleep(2 ** attempt)          # 2, 4, 8 s after the first
     return b""
 
 

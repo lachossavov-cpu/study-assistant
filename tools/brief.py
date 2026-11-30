@@ -223,19 +223,39 @@ def staleness_line(db, lang="en"):
 
 
 def live(db):
-    return [t for t in db["tasks"] if t.get("status") not in ("done", "dropped")]
+    """Open tasks that are the student's own: another language group's exam is not one,
+    and counting it made the report read out someone else's deadline."""
+    import coursework                                    # noqa: PLC0415
+    mine = coursework.my_language()
+    return [t for t in db["tasks"] if t.get("status") not in ("done", "dropped")
+            and coursework.for_me(t, mine)]
+
+
+_STARTS = {}
+
+
+def _covered(t):
+    import coursework                                    # noqa: PLC0415
+    return coursework.covered(t, _STARTS)
 
 
 def numbers(db):
+    _STARTS.clear()
+    _STARTS.update(db.get("course_starts") or {})
     ls = live(db)
     return {
         "open": len(ls),
         "done": len([t for t in db["tasks"] if t.get("status") == "done"]),
-        "overdue": [t for t in ls if (days_left(t) is not None and days_left(t) < 0)],
+        # a resit of something already handed in, or homework weeks past, is in its own
+        # collapsed group on the dashboard — counting it as overdue said "11 overdue"
+        # next to a tab that showed 8
+        "overdue": [t for t in ls if (days_left(t) is not None and days_left(t) < 0)
+                    and not _covered(t)],
         "urgent": [t for t in ls if (days_left(t) is not None and 0 <= days_left(t) <= 3)],
         "week": [t for t in ls if (days_left(t) is not None and 0 <= days_left(t) <= 7)],
         "undated": [t for t in ls if days_left(t) is None],
-        "ranked": sorted(ls, key=score, reverse=True),
+        # covered ones last, so the report never leads with them
+        "ranked": sorted(ls, key=lambda t: (not _covered(t), score(t)), reverse=True),
     }
 
 

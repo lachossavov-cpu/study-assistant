@@ -198,7 +198,7 @@ INTENTS = {
 
 # ---------------------------------------------------------------- state
 
-def task_view(t, lang, course_names=None):
+def task_view(t, lang, course_names=None, starts=None):
     loc = tasks_mod.localize(t, lang)
     return {
         "id": t["id"],
@@ -221,7 +221,8 @@ def task_view(t, lang, course_names=None):
         "source_url": t.get("source_url", ""),
         "submitted_at": t.get("submitted_at"),
         "resit_covered": t.get("resit_covered"),
-        "old_homework": bool(t.get("old_homework")),
+        # long past, or plainly from an earlier year/quarter: the collapsed "Older" group
+        "old_homework": bool(t.get("old_homework")) or coursework_mod().older(t, starts),
         "notes": t.get("notes", ""),
         "estimate_h": t.get("estimate_h"),
         "flags": t.get("flags", []),
@@ -251,12 +252,16 @@ def state(lang: str | None = Query(None)):
     lang = resolve_lang(lang)
     db = tasks_mod.load()
     n = brief_mod.numbers(db)
-    live = sorted((t for t in db["tasks"] if t.get("status") not in ("done", "dropped")),
-                  key=tasks_mod.score, reverse=True)
+    live = sorted(brief_mod.live(db), key=tasks_mod.score, reverse=True)
     # The big ring shows the most pressing DATED task, picked with the same score the
     # agenda uses — so the ring and the list never disagree. An overdue task therefore
     # wins over a nearer future one; the front end renders it red as overdue.
-    dated = [t for t in live if t.get("due") and tasks_mod.days_left(t) is not None]
+    # Not a resit of something already handed in, nor homework long past: the ring once
+    # said "29 days overdue — Language choice video RESIT" for a video handed in on time.
+    import coursework                                 # noqa: PLC0415
+    starts = db.get("course_starts") or {}
+    dated = [t for t in live if t.get("due") and tasks_mod.days_left(t) is not None
+             and not coursework.covered(t, starts)]
     nxt = max(dated, key=tasks_mod.score) if dated else None
     courses = followed_courses()
     names = {str(c["org_unit_id"]): c.get("name", "") for c in courses}
@@ -281,7 +286,7 @@ def state(lang: str | None = Query(None)):
             "week": len(n["week"]), "undated": len(n["undated"]),
         },
         "next_deadline": {"id": nxt["id"], "title": nxt["title"], "due": nxt["due"]} if nxt else None,
-        "tasks": [task_view(t, lang, names) for t in live],
+        "tasks": [task_view(t, lang, names, starts) for t in live],
         "done": [task_view(t, lang, names) for t in db["tasks"] if t.get("status") == "done"],
     }
 
@@ -378,8 +383,9 @@ def _briefs_worker(teams_now: bool = False):
     clock. Only messages not read before are sent, so pressing often costs little."""
     import briefs                                     # noqa: PLC0415
     try:
-        with BROWSER_LOCK:                            # it downloads through the same browser
-            res = briefs.run(teams_now=teams_now)
+        # the browser lock is taken inside, only around downloads and Teams: the reading
+        # itself can take minutes and must not hold up a Report press
+        res = briefs.run(teams_now=teams_now, lock=BROWSER_LOCK)
     except Exception as e:                            # noqa: BLE001
         res = {"written": [], "stored": [], "failed": [{"title": "", "why": str(e)[:200]}]}
     with BRIEFS_LOCK:
@@ -1473,7 +1479,7 @@ def setup_status():
         "ai": ai_on(),
         "teams": teams_on(),
         "language": coursework_mod().my_language(),
-        "languages": list(coursework_mod().LANGUAGES),
+        "languages": coursework_mod().school_languages(),
         "browser": {"found": bool(cdp.chrome_binary()),
                     "up": cdp.is_up() if autosync_enabled() else False},
         "feedback": {"email": bool(c.get("feedback", {}).get("email")),
@@ -1531,7 +1537,7 @@ def setup_save(body: SetupIn, request: Request):
     if body.teams is not None:
         c.setdefault("teams", {})["enabled"] = bool(body.teams)
     if body.language is not None:
-        if body.language and body.language not in coursework_mod().LANGUAGES:
+        if body.language and body.language not in coursework_mod().school_languages():
             raise HTTPException(400, "unknown language")
         c.setdefault("profile", {})["language"] = body.language
     paths.write_config(c)

@@ -115,6 +115,12 @@ DOWNLOAD_JS = r"""
     try {
       const r = await fetch(encodeURI(p), {credentials: 'include'});
       if (!r.ok) { out.push({err: r.status}); continue; }
+      // refuse by the announced size before reading the body: an image-heavy deck of
+      // 60 MB took minutes to pull through only to be thrown away
+      if (Number(r.headers.get('content-length') || 0) > MAX) {
+        try { r.body && r.body.cancel(); } catch (e) {}
+        out.push({err: 'too large'}); continue;
+      }
       const b = new Uint8Array(await r.arrayBuffer());
       if (b.length > MAX) { out.push({err: 'too large'}); continue; }
       let s = '';
@@ -127,15 +133,20 @@ DOWNLOAD_JS = r"""
 """
 
 
-def download_docs(docs):
+def download_docs(docs, max_bytes=MAX_DOC_BYTES):
     """Fetch the documents in the signed-in Brightspace tab. [(name, bytes, mime) | None]"""
     tab = cdp.find(cdp.bs_host())
     if not tab:
         return [None] * len(docs)
-    js = DOWNLOAD_JS % {"MAX": MAX_DOC_BYTES, "PATHS": json.dumps([d["path"] for d in docs])}
+    js = DOWNLOAD_JS % {"MAX": max_bytes, "PATHS": json.dumps([d["path"] for d in docs])}
     rows = json.loads(cdp.evaluate(tab, js, timeout=120) or "[]")
     out = []
     for d, r in zip(docs, rows):
+        if r and r.get("err") == "too large":
+            # downloaded fine, just not worth reading: different from a failed download,
+            # which must be tried again (an expired session fails every download)
+            out.append((Path(str(d.get("path") or "")).name, b"", "too-large"))
+            continue
         if not r or r.get("err"):
             out.append(None)
             continue
@@ -151,6 +162,9 @@ def download_docs(docs):
 USER_AGENT = "StudyAssistant/1 (+https://github.com/lachossavov-cpu/study-assistant)"
 
 
+_RESOLVED = {}
+
+
 class _IPv4FirstConnection(http.client.HTTPSConnection):
     """Try IPv4 addresses before IPv6, and give each address at most 10 s to connect.
 
@@ -160,8 +174,17 @@ class _IPv4FirstConnection(http.client.HTTPSConnection):
     """
 
     def connect(self):
-        infos = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
-        infos.sort(key=lambda i: i[0] != socket.AF_INET)
+        # The last good answer is kept: seen 30 Nov 2026, name lookups failing on and off
+        # for minutes ("getaddrinfo failed") while the service itself was fine — and the
+        # whole first reading of a course failed with it.
+        try:
+            infos = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+            _RESOLVED[(self.host, self.port)] = infos
+        except OSError:
+            infos = _RESOLVED.get((self.host, self.port))
+            if not infos:
+                raise
+        infos = sorted(infos, key=lambda i: i[0] != socket.AF_INET)
         err = OSError(f"no address for {self.host}")
         for family, kind, proto, _, addr in infos:
             sock = socket.socket(family, kind, proto)
@@ -196,6 +219,20 @@ def _req(url, data=None, headers=None, method=None):
             return e.code, json.loads(e.read() or b"{}")
         except json.JSONDecodeError:
             return e.code, {}
+
+
+def _req_retry(url, data=None, headers=None, method=None, tries=3):
+    """_req, again after 2 s and 6 s when the network itself fails (a name that will not
+    resolve, a dropped connection). An answer from the service — even an error — is
+    returned as it is."""
+    import time                                          # noqa: PLC0415
+    for i in range(tries):
+        try:
+            return _req(url, data, headers, method)
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(2 + 4 * i)
 
 
 def upload(base, name, data, mime):
@@ -256,21 +293,31 @@ def ensure_briefs(db, fetch_docs=download_docs, base=None) -> dict:
 BRIEF_FIELDS = ("brief_key", "brief", "instructions", "instructions_source")
 
 
-def run(teams_now: bool = False) -> dict:
+def run(teams_now: bool = False, lock=None) -> dict:
     """One pass: briefs for whatever is missing, saved without clobbering anything.
 
     Writing can take minutes, and the dashboard may change a task meanwhile (Done,
     Start). So the work is done on a copy, and only the brief fields are then copied
     onto a fresh read of the list.
+
+    lock: held only while the signed-in browser is used (downloads, Teams), never while
+    waiting for Opus — the first full reading of a course takes minutes, and holding
+    the browser all that time would leave a Report press waiting behind it.
     """
+    import contextlib                                    # noqa: PLC0415
+    held = lock or contextlib.nullcontext()
+
+    def with_browser(docs):
+        with held:
+            return download_docs(docs)
     import coursework                                    # noqa: PLC0415
     import tasks as tasks_mod                            # noqa: PLC0415
     work = tasks_mod.load()
-    res = ensure_briefs(work)
-    # Read the course pages (network, possibly minutes) BEFORE touching the saved list.
-    page_tasks, page_res = page_tasks_for(work)
+    res = ensure_briefs(work, fetch_docs=with_browser)
+    # Read the course (network, possibly minutes) BEFORE touching the saved list.
+    page_tasks, page_res = page_tasks_for(work, lock=lock)
     res["pages"] = page_res
-    chat_tasks, res["teams"] = teams_tasks_for(work, force=teams_now)
+    chat_tasks, res["teams"] = teams_tasks_for(work, force=teams_now, lock=lock)
     page_tasks += chat_tasks
     if res["written"] or res["stored"] or page_tasks:
         made = {t["id"]: t for t in work.get("tasks", []) if t.get("brief_key")}
@@ -281,6 +328,7 @@ def run(teams_now: bool = False) -> dict:
                 for k in BRIEF_FIELDS:
                     t[k] = src.get(k)
         added, _ = coursework.merge(db, page_tasks, tasks_mod.now())
+        res["pages"]["removed"] = prune_course_tasks(db, page_tasks, page_res)
         from_chats = {t["title"] for t in chat_tasks}
         res["pages"]["added"] = [a for a in added if a not in from_chats]
         res["teams"]["added"] = [a for a in added if a in from_chats]
@@ -290,6 +338,24 @@ def run(teams_now: bool = False) -> dict:
     return res
 
 
+def prune_course_tasks(db, fresh, report) -> list:
+    """Drop course-reading tasks the latest COMPLETE reading no longer finds.
+
+    The reading is redone when content changes, and the same thing can come back under
+    a new title ("Spanish Sit Oral Assessment" → "… (chapters 2-5)"): without this, both
+    stay on the list. Only after a reading with nothing failed and nothing left over, and
+    only tasks nobody has touched — still to do, no notes, never started."""
+    if report.get("failed") or report.get("left") or not report.get("parts"):
+        return []
+    keep = {t["source_key"] for t in fresh if t.get("source_key")}
+    gone = [t for t in db.get("tasks", [])
+            if str(t.get("source_key", "")).startswith("page:") and t["source_key"] not in keep
+            and t.get("status", "todo") == "todo" and not t.get("notes")]
+    ids = {id(t) for t in gone}
+    db["tasks"] = [t for t in db["tasks"] if id(t) not in ids]
+    return [t["title"] for t in gone]
+
+
 # ---------------------------------------------------------------- reading course pages
 
 def _tokens(s):
@@ -297,83 +363,340 @@ def _tokens(s):
             if w not in {"the", "and", "for", "with", "your", "you", "sit", "resit", "week"}}
 
 
+_CONTRASTS = (("oral", "written"), ("individual", "group"), ("presentation", "report"),
+              ("exam", "assignment"))
+
+
 def _same(a, b) -> bool:
     """Is page-task title `a` something already tracked as `b`? Word overlap, both ways."""
     ta, tb = _tokens(a), _tokens(b)
     if not ta or not tb:
         return False
-    return len(ta & tb) / min(len(ta), len(tb)) >= 0.6
+    # Words that make two otherwise alike titles two different things: the oral and the
+    # written exam share "Spanish Sit … Assessment (chapters 2-5)" and are still two.
+    la, lb = (a or "").lower(), (b or "").lower()
+    if set(re.findall(r"\d+", la)) != set(re.findall(r"\d+", lb)):
+        return False                                     # Report 1 / Report 2, week 3 / week 4
+    for x, y in _CONTRASTS:
+        if (x in ta and y in tb) or (y in ta and x in tb):
+            return False
+    # against the LONGER title: measured against the shorter one, "Spanish Sit Written
+    # Assessment" counted as the oral one (2 of its 3 words) and the written exam vanished
+    return len(ta & tb) / max(len(ta), len(tb)) >= 0.6
 
 
-def pages_key(ou, pages) -> str:
-    """One key per version of a course's pages. Any page changing means a new reading."""
-    parts = [cdp.bs_host(), str(ou)]
-    parts += sorted(f"{p['id']}:{p.get('mod') or ''}:{hashlib.sha1(p['text'].encode('utf-8')).hexdigest()[:12]}"
-                    for p in pages)
-    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+# A course is read in parts: each module group (the first two levels of the content
+# tree — "Languages / Spanish", "Block I / Assessment") with its pages AND its documents,
+# and each course's recent announcements. Reading the whole course as one piece meant
+# that one new slide re-read (and re-paid) everything; a part changes alone.
+#
+# A part's key depends only on the course content, never on who asks — so everyone in
+# the course shares one reading and only the first pays. The language filter runs here,
+# on the computer, before and after.
+UNIT_VERSION = "u1"
+UNIT_ITEMS = 8                  # pages + documents in one part
+UNIT_PDFS = 4                   # the service takes at most 6 documents per reading
+DOC_TEXT_MAX = 10000            # characters of one Word/PowerPoint/Excel file
+PDF_MAX_BYTES = 8 * 1024 * 1024
+PDF_MAX_PAGES = 40              # a 200-slide deck read as images costs more than it gives
+UNITS_PER_RUN = 80              # the first full reading spreads over a few checks
+PARALLEL_READS = 4
+READ_EXT = ("pdf", "docx", "pptx", "xlsx", "txt")
+NEWS_DAYS = 60
+
+
+def load_course() -> dict:
+    """What the last check saved for reading: pages, the content tree, announcements."""
+    import paths                                         # noqa: PLC0415
+    try:
+        d = json.loads((paths.HOME / "data" / "pages.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    return {"pages": d.get("pages") or [], "toc": d.get("toc") or {}, "news": d.get("news") or []}
 
 
 def load_pages():
-    import paths                                         # noqa: PLC0415
+    return load_course()["pages"]
+
+
+def _group(trail) -> str:
+    parts = [x.strip() for x in str(trail or "").split(" / ") if x.strip()]
+    return " / ".join(parts[:2]) or "Course"
+
+
+def unit_key(u) -> str:
+    sig = []
+    for it in u["items"]:
+        if it.get("ext"):
+            sig.append(f"d{it['id']}:{it.get('mod') or ''}")
+        else:
+            sig.append(f"p{it['id']}:{it.get('mod') or ''}:"
+                       f"{hashlib.sha1((it.get('text') or '').encode('utf-8')).hexdigest()[:12]}")
+    raw = "\n".join([cdp.bs_host(), UNIT_VERSION, str(u["ou"]), u["name"]] + sorted(sig))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def content_units(course, mine=None, now=None) -> list:
+    """The parts to read, each {ou, name, module, items, key}. Another language group's
+    modules, documents and announcements are left out before anything is downloaded."""
+    from datetime import datetime, timedelta             # noqa: PLC0415
+    import coursework                                    # noqa: PLC0415
+    now = now or datetime.now()
+    groups = {}
+
+    def unit(ou, name):
+        return groups.setdefault((str(ou), name), {"pages": [], "docs": [], "module": None})
+
+    for ou, rows in (course.get("toc") or {}).items():
+        for r in rows or []:
+            if r.get("hidden") or r.get("type") != "File":
+                continue
+            ext = str(r.get("url") or "").split("?")[0].rsplit(".", 1)[-1].lower()
+            where = r.get("where") or ""
+            if ext not in READ_EXT or coursework.for_other_language(r.get("title") or "", where, mine):
+                continue
+            u = unit(ou, _group(where))
+            u["docs"].append({"id": r["id"], "title": r.get("title") or "", "path": r.get("url"),
+                              "mod": r.get("mod") or "", "ext": ext, "where": where})
+            mods = r.get("path") or []
+            u["module"] = u["module"] or (mods[:2][-1] if mods else None)
+    for pg in course.get("pages") or []:
+        if not (pg.get("text") or "").strip():
+            continue
+        if coursework.for_other_language(pg.get("title") or "", pg.get("path") or "", mine):
+            continue
+        unit(pg["ou"], _group(pg.get("path") or pg.get("title")))["pages"].append(
+            {"id": pg["id"], "title": pg.get("title") or "", "path": pg.get("path") or "",
+             "text": pg["text"], "mod": pg.get("mod") or ""})
+    # Announcements carry what is nowhere else: a cancelled class, a moved deadline, a
+    # session to prepare for. Recent ones only — last term's do not need doing.
+    cutoff = now - timedelta(days=NEWS_DAYS)
+    for n in course.get("news") or []:
+        when = str(n.get("start") or n.get("created") or "")
+        try:
+            at = datetime.fromisoformat(when.replace("Z", "+00:00")).replace(tzinfo=None)
+        except ValueError:
+            continue
+        if at < cutoff or coursework.for_other_language(n.get("title") or "", "", mine):
+            continue
+        unit(n["ou"], "Announcements")["pages"].append(
+            {"id": f"n{n['id']}", "title": n.get("title") or "",
+             "path": f"Announcement of {when[:10]}: {n.get('title') or ''}",
+             "text": n.get("body") or n.get("title") or "", "mod": when})
+    out = []
+    for (ou, name), g in sorted(groups.items()):
+        if coursework.for_other_language("", name, mine):
+            continue
+        items = (sorted(g["pages"], key=lambda x: str(x["id"]))
+                 + sorted(g["docs"], key=lambda x: str(x["id"])))
+        part, pdfs = [], 0
+        for it in items:
+            pdf = it.get("ext") == "pdf"
+            if part and (len(part) >= UNIT_ITEMS or (pdf and pdfs >= UNIT_PDFS)):
+                out.append({"ou": ou, "name": name, "module": g["module"], "items": part})
+                part, pdfs = [], 0
+            part.append(it)
+            pdfs += pdf
+        if part:
+            out.append({"ou": ou, "name": name, "module": g["module"], "items": part})
+    for u in out:
+        u["key"] = unit_key(u)
+    return out
+
+
+def xlsx_text(data: bytes) -> str:
     try:
-        return json.loads((paths.HOME / "data" / "pages.json").read_text(encoding="utf-8")).get("pages") or []
-    except (OSError, json.JSONDecodeError):
-        return []
+        z = zipfile.ZipFile(io.BytesIO(data))
+        xml = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+    except (zipfile.BadZipFile, KeyError):
+        return ""
+    return "\n".join(re.sub(r"<[^>]+>", "", m) for m in re.findall(r"<si>(.*?)</si>", xml, re.S)).strip()
 
 
-def page_tasks_for(db, pages=None, base=None, today=None):
-    """Tasks the summary service finds in the text of each course's sections and pages.
-    Returns (tasks ready for coursework.merge, a short report)."""
+def pdf_pages(data: bytes) -> int:
+    """Page count from the page objects; 0 when they are compressed (then the size cap
+    is the only guard)."""
+    return len(re.findall(rb"/Type\s*/Page(?![s\w])", data))
+
+
+def doc_payload(it, blob):
+    """('text', str) or ('pdf', (filename, bytes)) for one downloaded document, or None."""
+    if not blob:
+        return None
+    name, data, _mime = blob
+    if it.get("ext") == "pdf" or data[:4] == b"%PDF":
+        if len(data) > PDF_MAX_BYTES or pdf_pages(data) > PDF_MAX_PAGES:
+            return None
+        return ("pdf", (name if name.lower().endswith(".pdf") else name + ".pdf", data))
+    if it.get("ext") == "xlsx":
+        text = xlsx_text(data)
+    elif it.get("ext") in ("docx", "pptx"):
+        text = office_text(data)
+    else:
+        text = data.decode("utf-8", "replace")
+    text = text.strip()
+    return ("text", text[:DOC_TEXT_MAX]) if text else None
+
+
+def _empty_path():
+    import paths                                         # noqa: PLC0415
+    return paths.HOME / "data" / "parts_empty.json"
+
+
+def page_tasks_for(db, pages=None, base=None, today=None, course=None,
+                   fetch_docs=None, lock=None, budget=UNITS_PER_RUN):
+    """Tasks the summary service finds in the courses' pages, documents and
+    announcements. Returns (tasks ready for coursework.merge, a short report).
+
+    Every part's reading is fetched every time (from the service's store when nothing
+    changed — free and fast), so the full set comes back and coursework.merge keeps it
+    current. Only parts the service has never seen are downloaded and read."""
+    import contextlib                                    # noqa: PLC0415
+    from concurrent.futures import ThreadPoolExecutor    # noqa: PLC0415
     from datetime import date                            # noqa: PLC0415
+    import coursework                                    # noqa: PLC0415
     base = base if base is not None else service_url()
-    report = {"courses": 0, "read": [], "stored": [], "failed": []}
+    report = {"courses": 0, "parts": 0, "cached": 0, "new": 0, "left": 0,
+              "read": [], "stored": [], "failed": []}
     if not base:
         return [], report
-    import coursework                                    # noqa: PLC0415
-    pages = pages if pages is not None else load_pages()
+    if course is None:
+        course = load_course() if pages is None else {"pages": pages, "toc": {}, "news": []}
+    fetch_docs = fetch_docs or (lambda docs: download_docs(docs, max_bytes=PDF_MAX_BYTES))
     mine = coursework.my_language()
-    by_ou = {}
-    for p in pages:
-        if coursework.for_other_language(p.get("title", ""), p.get("path", ""), mine):
-            continue                                     # another language class's pages
-        if (p.get("text") or "").strip():
-            by_ou.setdefault(str(p["ou"]), []).append(p)
+    units = content_units(course, mine)
     names = {c["org_unit_id"]: c["name"] for c in cdp.courses()}
-    out = []
-    for ou, ps in by_ou.items():
-        report["courses"] += 1
-        known = [t["title"] for t in db.get("tasks", [])
-                 if str(t.get("source_unit")) == ou and not str(t.get("source_key", "")).startswith("page:")]
-        key = pages_key(ou, ps)
+    report["courses"] = len({u["ou"] for u in units})
+    report["parts"] = len(units)
+    try:
+        empty = set(json.loads(_empty_path().read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        empty = set()
+    units = [u for u in units if u["key"] not in empty]
+
+    # Is the service there at all? Seen 30 Nov 2026: a DNS outage, and the first full
+    # reading downloaded 190 documents for half an hour only to fail on every part.
+    try:
+        if _req_retry(f"{base}/health")[0] != 200:
+            raise OSError("service not answering")
+    except (OSError, ValueError) as e:
+        report["failed"].append({"course": "", "part": "", "why": f"summary service unreachable: {str(e)[:120]}"})
+        return [], report
+
+    def look(u):
         try:
-            s, j = _req(f"{base}/extract?key={key}")
-            if s == 200:
-                report["stored"].append(names.get(ou, ou))
+            s, j = _req_retry(f"{base}/extract?key={u['key']}")
+            return j if s == 200 else None
+        except (OSError, ValueError):
+            return None
+    with ThreadPoolExecutor(PARALLEL_READS) as ex:
+        hits = list(ex.map(look, units))
+    results, todo = [], []
+    for u, j in zip(units, hits):
+        if j is not None:
+            results.append((u, j))
+        else:
+            todo.append(u)
+    report["cached"] = len(results)
+    report["left"] = max(0, len(todo) - budget)
+    todo = todo[:budget]
+
+    # The documents those parts need, through the signed-in browser. Only this holds
+    # the browser; the reading itself (minutes, the first time) runs without it, so a
+    # Report pressed meanwhile is not stuck behind it.
+    need = [(u, it) for u in todo for it in u["items"] if it.get("ext")]
+    blobs = {}
+    if need:
+        with (lock or contextlib.nullcontext()):
+            for i in range(0, len(need), 8):
+                batch = need[i:i + 8]
+                try:
+                    got = fetch_docs([{"path": it["path"], "title": it["title"]} for _, it in batch])
+                except Exception:                                # noqa: BLE001
+                    got = [None] * len(batch)
+                for (u, it), b in zip(batch, got):
+                    blobs[(u["key"], it["id"])] = b
+                if i == 0 and len(batch) >= 3 and all(b is None for b in got):
+                    break   # nothing comes down at all: the session has lapsed — stop here
+        if all(b is None for b in blobs.values()):
+            report["failed"].append({"course": "", "part": "", "why":
+                                     "Brightspace documents could not be downloaded — the sign-in may have expired"})
+
+    known = {}
+    for t in db.get("tasks", []):
+        if t.get("status") not in ("done", "dropped") and not str(t.get("source_key", "")).startswith("page:"):
+            known.setdefault(str(t.get("source_unit")), []).append(t["title"])
+    day = today or date.today().isoformat()
+
+    def read(u):
+        texts, tickets = [], []
+        if any(it.get("ext") and blobs.get((u["key"], it["id"])) is None for it in u["items"]):
+            # A document did not come down. Reading the rest would store an incomplete
+            # reading under this key for good — try the whole part again next time.
+            return u, None, "a document could not be downloaded"
+        for it in u["items"]:
+            if not it.get("ext"):
+                texts.append({"title": it["title"], "path": it["path"], "text": it["text"]})
+                continue
+            got = doc_payload(it, blobs.get((u["key"], it["id"])))
+            if not got:
+                continue
+            if got[0] == "text":
+                texts.append({"title": it["title"], "path": f"{it['where']} / {it['title']}", "text": got[1]})
             else:
-                body = {"key": key, "course": names.get(ou, ""), "today": today or date.today().isoformat(),
-                        "known": known[:150],
-                        "pages": [{"title": p["title"], "path": p.get("path", ""), "text": p["text"]} for p in ps]}
-                s, j = _req(f"{base}/extract", json.dumps(body).encode("utf-8"),
-                            {"content-type": "application/json"}, "POST")
-                if s != 200:
-                    report["failed"].append({"course": names.get(ou, ou), "why": j.get("error") or f"HTTP {s}"})
-                    if s == 429:
-                        break
-                    continue
-                report["read"].append(names.get(ou, ou))
+                try:
+                    tickets.append({"ticket": upload(base, got[1][0], got[1][1], "application/pdf"),
+                                    "name": it["title"][:120]})
+                except (OSError, RuntimeError, ValueError):
+                    pass
+        if not texts and not tickets:
+            return u, None, "empty"
+        body = {"key": u["key"], "course": names.get(u["ou"], ""), "today": day,
+                "known": known.get(u["ou"], [])[:150], "pages": texts, "tickets": tickets}
+        try:
+            s, j = _req_retry(f"{base}/extract", json.dumps(body).encode("utf-8"),
+                              {"content-type": "application/json"}, "POST")
         except (OSError, ValueError) as e:
-            report["failed"].append({"course": names.get(ou, ou), "why": str(e)[:160]})
-            continue
+            return u, None, str(e)[:160]
+        return (u, j, None) if s == 200 else (u, None, j.get("error") or f"HTTP {s}")
+
+    with ThreadPoolExecutor(PARALLEL_READS) as ex:
+        for u, j, err in ex.map(read, todo):
+            if err == "empty":
+                empty.add(u["key"])                      # nothing readable: do not retry
+            elif err == "a document could not be downloaded":
+                report["left"] += 1                      # again at the next check
+            elif err:
+                report["failed"].append({"course": names.get(u["ou"], u["ou"]), "part": u["name"], "why": err})
+            else:
+                results.append((u, j))
+                report["new"] += 1
+    try:
+        _empty_path().parent.mkdir(parents=True, exist_ok=True)
+        tmp = _empty_path().with_suffix(".tmp")
+        tmp.write_text(json.dumps(sorted(empty)[-5000:]), encoding="utf-8")
+        tmp.replace(_empty_path())
+    except OSError:
+        pass
+    new_ous = {u["ou"] for u in todo}
+    for ou in sorted({u["ou"] for u in units}):
+        (report["read"] if ou in new_ous else report["stored"]).append(names.get(ou, ou))
+
+    # One list across all courses: the Come Back Day is announced in the module course
+    # and in the placement course, and is still one day.
+    out, seen = [], [k for ks in known.values() for k in ks]
+    for u, j in results:
         for x in j.get("tasks") or []:
-            if any(_same(x["title"], k) for k in known):
-                continue                                  # already tracked under another name
+            if any(_same(x["title"], k) for k in seen):
+                continue                                  # tracked already, or found twice
             if coursework.for_other_language(x["title"], x.get("source", ""), mine):
                 continue
-            out.append(_page_task(x, ou, names.get(ou, ""), cdp.base_url()))
+            seen.append(x["title"])
+            out.append(_page_task(x, u["ou"], names.get(u["ou"], ""), cdp.base_url(), u))
     return out, report
 
 
-def _page_task(x, ou, course, bs_base):
+def _page_task(x, ou, course, bs_base, unit=None):
     from datetime import datetime, timedelta             # noqa: PLC0415
     import coursework                                    # noqa: PLC0415
     due = x.get("due") or None
@@ -382,19 +705,25 @@ def _page_task(x, ou, course, bs_base):
     steps = [s for s in x.get("steps") or [] if s.strip()]
     text = "\n".join([x.get("summary", "").strip()] + ([""] + [f"{i}. {s}" for i, s in enumerate(steps, 1)] if steps else []))
     old = bool(due) and datetime.fromisoformat(due) < datetime.now() - timedelta(days=coursework.OLD_AFTER_DAYS)
+    news = bool(unit) and unit.get("name") == "Announcements"
     return {
         "source_key": f"page:{ou}:{coursework._slug(x['title'])}",
         "id": f"{coursework._slug(x['title'])}-pg{ou}",
         "title": x["title"],
-        "type": "from course page",
+        "type": "from announcement" if news else "from course page",
         "due": due,
         "auto": True,
         "source_unit": str(ou),
         "course": course,
-        "source_url": f"{bs_base}/d2l/le/content/{ou}/Home",
+        "source_url": (f"{bs_base}/d2l/lms/news/main.d2l?ou={ou}" if news else
+                       f"{bs_base}/d2l/le/lessons/{ou}/units/{unit['module']}" if unit and unit.get("module") else
+                       f"{bs_base}/d2l/le/content/{ou}/Home"),
+        "where": (unit or {}).get("name") or "",
         "description": "",
         "instructions": text.strip(),
-        "instructions_source": f"AI reading (Claude Opus 5.5) of the course page “{x.get('source', '')}” — check the page",
+        "instructions_source": (f"AI reading (Claude Opus 5.5) of “{x.get('source', '')}”"
+                                + (f" in {unit['name']}" if unit and not news else "")
+                                + " — check it in Brightspace"),
         "deliverables": [], "requirements": [], "resources": [],
         "old_homework": old,
     }
@@ -449,7 +778,7 @@ def teams_pages(convs, seen_ids):
     return pages, ids
 
 
-def teams_tasks_for(db, convs=None, base=None, today=None, now=None, force=False):
+def teams_tasks_for(db, convs=None, base=None, today=None, now=None, force=False, lock=None):
     """Tasks the service finds in Teams posts that have not been read yet.
     Returns (tasks, report). The report carries 'seen' — the message ids to remember once
     the tasks are saved, so a crash in between means reading them again, not losing them."""
@@ -475,7 +804,9 @@ def teams_tasks_for(db, convs=None, base=None, today=None, now=None, force=False
         except ValueError:
             pass
     if convs is None:
-        r = teams.fetch_messages()
+        import contextlib                                # noqa: PLC0415
+        with (lock or contextlib.nullcontext()):
+            r = teams.fetch_messages()
         if not r.get("ok"):
             report["failed"] = r.get("message") or r.get("reason")
             return [], report

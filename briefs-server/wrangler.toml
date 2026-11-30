@@ -17,6 +17,9 @@ crons = ["17 * * * *"]
 [vars]
 DAILY_LIMIT = "60"
 PER_IP_LIMIT = "15"
+# reading course content: one call per module, so far more of them
+EXTRACT_PER_IP = "150"
+EXTRACT_DAILY = "1000"
 
 # Secrets — never in this file. Set them once with:
 #   npx wrangler secret put ANTHROPIC_API_KEY
