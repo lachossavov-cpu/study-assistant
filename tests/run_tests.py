@@ -512,6 +512,89 @@ def test_speak(network):
     check("късият текст остава едно парче",
           lambda: eq(len(speak_mod.chunks("Short.", 2800)), 1))
 
+    def pieces_ahead_in_order():
+        """Гласовата услуга е по-бавна от говора (измерено: 0,53x), затова парчетата се
+        синтезират по няколко наведнъж. Проверява се без мрежа, с фалшива услуга:
+        редът се пази, паралелът е ограничен, празно парче не се праща, а „no audio"
+        се опитва наново."""
+        import asyncio
+        import edge_tts as et
+        state = {"now": 0, "peak": 0, "failed_once": False, "sent": []}
+
+        class FakeCommunicate:
+            def __init__(self, text, *a, **k):
+                self.text = text
+
+            async def stream(self):
+                state["sent"].append(self.text)
+                state["now"] += 1
+                state["peak"] = max(state["peak"], state["now"])
+                try:
+                    # later pieces finish FIRST, to prove the order is kept anyway
+                    await asyncio.sleep(0.05 * (10 - len(state["sent"]) % 10))
+                    if "Three" in self.text and not state["failed_once"]:
+                        state["failed_once"] = True
+                        raise et.exceptions.NoAudioReceived("no audio")
+                    yield {"type": "audio", "data": self.text.encode()}
+                finally:
+                    state["now"] -= 1
+
+        text = ("Piece One is here. " * 12 + "\n\n— \n\n" + "Piece Two is here. " * 12
+                + "\n\n" + "Piece Three is here. " * 12 + "\n\n" + "Piece Four. " * 20)
+        keep = speak_mod.edge_tts.Communicate
+        speak_mod.edge_tts.Communicate = FakeCommunicate
+
+        async def collect():
+            return [d async for d in speak_mod.stream_synth(text, "v", "+0%")]
+        try:
+            out = asyncio.run(collect())
+        finally:
+            speak_mod.edge_tts.Communicate = keep
+        words = [w for w in b"".join(out).decode().split() if w in ("One", "Two", "Three", "Four.")]
+        order = [w for i, w in enumerate(words) if i == 0 or w != words[i - 1]]
+        eq(order, ["One", "Two", "Three", "Four."], "редът на парчетата: ")
+        assert state["peak"] <= speak_mod.PARALLEL, f"{state['peak']} едновременно"
+        assert state["peak"] > 1, "нищо не се синтезира напред"
+        assert state["failed_once"] and sum("Three" in s for s in state["sent"]) >= 2, "без повторен опит"
+        assert not any(s.strip() == "—" for s in state["sent"]), "празно парче е пратено"
+        return f"{len(out)} парчета по ред, до {state['peak']} едновременно, „no audio“ се опитва пак"
+    check("гласът се синтезира напред, на парчета, без да губи реда", pieces_ahead_in_order)
+
+    def voice_fallback():
+        import speak
+        eq(speak.fallback_voice("en-US-AndrewMultilingualNeural"), "en-US-AndrewNeural")
+        eq(speak.fallback_voice("bg-BG-BorislavNeural"), "bg-BG-BorislavNeural")
+        calls = []
+
+        class Comm:
+            def __init__(self, part, voice, **kw):
+                calls.append(voice)
+                self.voice = voice
+
+            async def stream(self):
+                if "Multilingual" in self.voice:
+                    raise speak.edge_tts.exceptions.NoAudioReceived("no audio")
+                yield {"type": "audio", "data": b"mp3"}
+
+        keep, keep_sleep = speak.edge_tts.Communicate, speak.asyncio.sleep
+        speak.edge_tts.Communicate = Comm
+
+        async def nosleep(_):
+            return None
+        speak.asyncio.sleep = nosleep
+        try:
+            out = speak.asyncio.run(speak._piece("Hi.", "en-US-AndrewMultilingualNeural", "+0%", "+0%", "+0Hz",
+                                                 speak.asyncio.Semaphore(1)))
+        finally:
+            speak.edge_tts.Communicate, speak.asyncio.sleep = keep, keep_sleep
+        eq(out, b"mp3")
+        eq(calls, ["en-US-AndrewMultilingualNeural", "en-US-AndrewNeural"], "опити: ")
+        eq(speak._usable("en-US-AndrewMultilingualNeural"), "en-US-AndrewNeural", "следващият отговор: ")
+        speak._REFUSED_AT.clear()
+        eq(speak._usable("en-US-AndrewMultilingualNeural"), "en-US-AndrewMultilingualNeural")
+        return "един отказ → веднага обикновеният глас и за следващите 15 минути"
+    check("отказ от многоезичния глас → същият говорител без Multilingual", voice_fallback)
+
     if not network:
         skip("edge-tts произвежда валиден MP3", "--no-network")
         return
@@ -724,6 +807,20 @@ def test_shared_copy():
             call("/api/setup", "POST", {"teams": False})
             return "изключен по подразбиране, state носи schedule, настройката го превключва"
         check("Teams разписанието е изключено по подразбиране и се превключва", teams_flag)
+
+        def language_class():
+            """Кой чужд език учи човекът — пита се в настройката и отсява чуждите групи."""
+            _, j = call("/api/setup")
+            eq(j["language"], "", "по подразбиране: ")
+            assert "Spanish" in j["languages"] and "Chinese" in j["languages"], j["languages"]
+            _, j = call("/api/setup", "POST", {"language": "Spanish"})
+            eq(j["language"], "Spanish", "след запис: ")
+            cfgf = json.loads((home / "config.json").read_text(encoding="utf-8"))
+            eq(cfgf["profile"]["language"], "Spanish")
+            eq(call("/api/setup", "POST", {"language": "Klingon"})[0], 400, "непознат език: ")
+            call("/api/setup", "POST", {"language": ""})
+            return "избира се от списък, пише се в profile.language, непознат се отказва"
+        check("езиковата група се избира в настройката", language_class)
 
         CYR = re.compile(r"[Ѐ-ӿ]")
 
@@ -1201,6 +1298,196 @@ def test_multi_course():
             srv.shutdown()
         return "1 написано, съученикът го получава без плащане, таванът спира"
     check("описанията: от склада, ново, таван — срещу фалшива услуга", briefs_against_fake_service)
+
+    # ---------------------------------------------------------------- everything that asks for work
+    import coursework
+    from datetime import datetime as _dt
+
+    def title_dates():
+        now = _dt(2026, 11, 30, 9)
+        cases = {"Para lunes 30 de noviembre": "2026-11-30T23:59",
+                 "Deberes para viernes 13 de noviembre": "2026-11-13T23:59",
+                 "Deberes para semana 2, clase 2 (20 de noviembre)": "2026-11-20T23:59",
+                 "Hand in before December 7th": "2026-12-07T23:59",
+                 "Deadline 2 januari": "2027-01-02T23:59",
+                 "Homework for week 6": None, "Deberes (homework) W4": None}
+        for text, want in cases.items():
+            eq(coursework.date_in_title(text, now), want, f"{text}: ")
+        return f"{len(cases)} заглавия на испански, английски и нидерландски"
+    check("датата се разчита от заглавието на домашното", title_dates)
+
+    def checklist_and_worktodo():
+        names = {"324155": "EFM"}
+        now = _dt(2026, 11, 30, 9)
+        c = {"ou": "324155", "id": 6760, "name": "Para lunes 30 de noviembre", "items": [],
+             "text": "-estudiar vocabulario &#233;l car&#225;cter (p. 78)\n-p. 157, ejercicio 11\n-p. 158, ejercicio 12"}
+        t = coursework.checklist_task(c, "https://bs.example", names, now)
+        eq(t["due"], "2026-11-30T23:59", "срок: ")
+        eq(t["instructions"].splitlines(), ["estudiar vocabulario él carácter (p. 78)",
+                                            "p. 157, ejercicio 11", "p. 158, ejercicio 12"], "редове: ")
+        assert t["source_url"].endswith("checklistId=6760"), t["source_url"]
+        eq(t["type"], "homework", "")
+        assert not t["old_homework"]
+        old = coursework.checklist_task(dict(c, id=1, name="Deberes para viernes 13 de octubre"), "x", names, now)
+        assert old["old_homework"], "домашно отпреди месец не е в „по-стари“"
+        d = coursework.worktodo_task({"ou": "324155", "id": 9, "title": "Questions OnLogic", "type": 6,
+                                      "due": "2026-11-26T21:59:00.000Z", "url": "/d2l/le/content/324155/viewContent/1/View"},
+                                     "https://bs.example", names)
+        eq(d["type"], "discussion", "дискусия: ")
+        eq(coursework.worktodo_task({"ou": "1", "id": 2, "title": "Folder", "type": 3, "url": "/d2l/lms/dropbox/x"},
+                                    "x", names), None, "папката се дублира: ")
+        return "чеклист със срок, букви, редове и линк; дискусия; папката не се повтаря"
+    check("чеклистите и Work To Do стават задачи", checklist_and_worktodo)
+
+    def merge_keeps_mine():
+        now = _dt(2026, 11, 30, 9)
+        c = {"ou": "1", "id": 5, "name": "Para lunes 30 de noviembre", "items": [], "text": "-a\n-b"}
+        db = {"tasks": []}
+        added, _ = coursework.merge(db, [coursework.checklist_task(c, "x", {}, now)], "t1")
+        eq(len(added), 1, "")
+        db["tasks"][0]["status"] = "done"
+        db["tasks"][0]["notes"] = "mine"
+        added, updated = coursework.merge(db, [coursework.checklist_task(dict(c, text="-a\n-b\n-c"), "x", {}, now)], "t2")
+        eq((added, len(db["tasks"])), ([], 1), "дубликат: ")
+        t = db["tasks"][0]
+        eq((t["status"], t["notes"]), ("done", "mine"), "промяната на човека е изтрита: ")
+        assert t["instructions"].endswith("c"), "новият текст не стигна"
+        t["brief_key"] = "k"
+        t["instructions"] = "BRIEF"
+        coursework.merge(db, [coursework.checklist_task(dict(c, text="-z"), "x", {}, now)], "t3")
+        eq(t["instructions"], "BRIEF", "суровият текст изтри описанието: ")
+        return "без дубликати; статус и бележки остават; описанието печели пред суровия текст"
+    check("сливането пази това, което човекът е променил", merge_keeps_mine)
+
+    def pages_against_fake_service():
+        import http.server as hs
+        seen = {}
+
+        class Svc(hs.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def send(self, code, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                return self.send(404, {"error": "none"})
+
+            def do_POST(self):
+                seen["body"] = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                return self.send(200, {"tasks": [
+                    {"title": "Register for the resit in Osiris", "due": "2026-12-01", "summary": "Resits need it.",
+                     "steps": ["Open Osiris", "Register"], "source": "Osiris registration"},
+                    {"title": "Group report sit", "due": "", "summary": "dup", "steps": [], "source": "x"}]})
+
+        srv = hs.ThreadingHTTPServer(("127.0.0.1", 0), Svc)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        keep_host, keep_courses = briefs.cdp.bs_host, briefs.cdp.courses
+        briefs.cdp.bs_host = lambda: "brightspace.example.nl"
+        briefs.cdp.courses = lambda: [{"org_unit_id": "7", "name": "Workplacement"}]
+        try:
+            db = {"tasks": [{"id": "g", "title": "Group Report - Sit", "source_unit": "7"}]}
+            pages = [{"ou": "7", "id": "m1", "title": "Osiris registration", "path": "WP / Osiris",
+                      "text": "Register for resits in Osiris before 1 December.", "mod": "2026-11-01"}]
+            tasks, rep = briefs.page_tasks_for(db, pages=pages, base=f"http://127.0.0.1:{srv.server_address[1]}",
+                                               today="2026-11-30")
+        finally:
+            briefs.cdp.bs_host, briefs.cdp.courses = keep_host, keep_courses
+            srv.shutdown()
+        eq([t["title"] for t in tasks], ["Register for the resit in Osiris"], "задачи (без дубликата): ")
+        eq(tasks[0]["due"], "2026-12-01T23:59", "срок: ")
+        assert "1. Open Osiris" in tasks[0]["instructions"] and "AI reading" in tasks[0]["instructions_source"]
+        assert "Group Report - Sit" in seen["body"]["known"], "известните не се пращат"
+        eq(rep["read"], ["Workplacement"], "")
+        return "страницата става задача със срок и стъпки; вече проследеното се пропуска"
+    check("страниците на курса се четат в задачи — срещу фалшива услуга", pages_against_fake_service)
+
+    def language_filter():
+        import coursework
+        keep = [("Para lunes 30 de noviembre", ""), ("Deberes para el 27 de noviembre", ""),
+                ("Register for next quarter's courses in Osiris", ""), ("Homework for week 5", ""),
+                ("Material for the course", "Languages / Spanish")]
+        drop = [("Character sheets", "Languages / Chinese"), ("Hausaufgaben für Montag", ""),
+                ("Devoirs pour lundi", ""), ("German Year 1 chat", "")]
+        for t, pth in keep:
+            assert not coursework.for_other_language(t, pth, "Spanish"), f"изхвърля своето: {t}"
+        for t, pth in drop:
+            assert coursework.for_other_language(t, pth, "Spanish"), f"оставя чуждото: {t}"
+        # без избран език — нищо не се пипа
+        assert not any(coursework.for_other_language(t, p, "") for t, p in drop)
+        data = {"checklists": [{"ou": "1", "id": "1", "name": "Deberes para el 27 de noviembre", "text": "", "items": []},
+                               {"ou": "1", "id": "2", "name": "Hausaufgaben für Freitag", "text": "", "items": []}]}
+        got = [t["title"] for t in coursework.collect(data, "https://bs.example", {"1": "C"}, mine="Spanish")]
+        eq(got, ["Deberes para el 27 de noviembre"], "чеклисти: ")
+        return "испанецът вижда испанските домашни, не китайските или немските; без избор — всичко"
+    check("домашните на другите езикови групи не се показват", language_filter)
+
+    def teams_against_fake_service():
+        import http.server as hs
+        got = {}
+
+        class Svc(hs.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def send(self, code, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                return self.send(404, {"error": "none"})
+
+            def do_POST(self):
+                got.setdefault("bodies", []).append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+                return self.send(200, {"tasks": [
+                    {"title": "Book your Spanish oral exam slot", "due": "2026-12-04", "summary": "Mandatory.",
+                     "steps": ["Open the booking link", "Pick a slot"], "source": "Spanish Year 1 chat"},
+                    {"title": "German oral exam booking", "due": "", "summary": "x", "steps": [], "source": "x"},
+                    {"title": "Group report sit", "due": "", "summary": "dup", "steps": [], "source": "x"}]})
+
+        srv = hs.ThreadingHTTPServer(("127.0.0.1", 0), Svc)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        import coursework
+        keep_lang, keep_seen = coursework.my_language, briefs._seen_path
+        coursework.my_language = lambda: "Spanish"
+        briefs._seen_path = lambda: TMP / "teams_seen.json"
+        (TMP / "teams_seen.json").unlink(missing_ok=True)
+        convs = [{"id": "19:a", "topic": "Spanish Year 1 chat", "kind": "chat", "messages": [
+                     {"id": "1", "time": "2026-11-27T11:07:35Z", "subject": "", "text": "Dear students, book your oral exam slot."},
+                     {"id": "2", "time": "2026-11-27T11:30:00Z", "subject": "", "text": "x" * 9000}]},
+                 {"id": "19:b", "topic": "270-IB1-01", "kind": "topic", "messages": [
+                     {"id": "3", "time": "2026-11-27T11:38:00Z", "subject": "Bcom week 4", "text": "Your group presents."}]}]
+        try:
+            db = {"tasks": [{"id": "g", "title": "Group Report - Sit", "status": "todo"}]}
+            tasks, rep = briefs.teams_tasks_for(db, convs=convs, base=base, today="2026-11-30", force=True)
+            seen = rep.pop("seen")
+            briefs._save_seen(seen)
+            again, rep2 = briefs.teams_tasks_for(db, convs=convs, base=base, today="2026-11-30", force=True)
+        finally:
+            coursework.my_language, briefs._seen_path = keep_lang, keep_seen
+            srv.shutdown()
+        eq([t["title"] for t in tasks], ["Book your Spanish oral exam slot"], "задачи (без немската и дубликата): ")
+        eq(tasks[0]["type"], "from Teams")
+        assert tasks[0]["source_key"].startswith("teams:"), tasks[0]["source_key"]
+        body = got["bodies"][0]
+        assert "Spanish" in body["note"], body["note"]
+        assert all(len(p["text"]) <= 8000 for p in body["pages"]), "страница над 8000 знака"
+        eq(len(body["pages"]), 3, "дълъг разговор се цепи на страници: ")
+        assert "Group Report - Sit" in body["known"]
+        eq(sorted(seen["ids"]), ["1", "2", "3"])
+        eq((again, rep2["read"], len(got["bodies"])), ([], 0, 1), "второ четене на същото: ")
+        return "нови съобщения → задачи; прочетеното не се праща втори път; бележка за езика"
+    check("Teams каналите и чатовете се четат в задачи — срещу фалшива услуга", teams_against_fake_service)
 
 
 def test_server(proc, network):
@@ -2164,7 +2451,13 @@ def test_server(proc, network):
             """Регресия: прекъснат поток се записваше в кеша и следващото пускане
             сервираше отрязаното парче завинаги."""
             import http.client
-            txt = f"Partial stream probe {time.time():.3f}."
+            # Long, so it is many pieces: a one-sentence text is now synthesised whole and
+            # sent in one go, which finishes before the listener can hang up — and then
+            # caching it is right, because nothing was cut off. Twelve sentences stopped
+            # being enough once the service got fast again (three pieces, all at once, all
+            # in the socket buffer before the hang-up) — so about a megabyte of audio.
+            txt = f"Partial stream probe {time.time():.3f}. " + " ".join(
+                f"This is sentence number {i} of a long answer that is stopped part way." for i in range(60))
             _, j, _ = req("/api/speak", "POST", {"text": txt})
             key = j["url"].rsplit("/", 1)[-1]
             conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)

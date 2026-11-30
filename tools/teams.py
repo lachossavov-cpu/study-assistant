@@ -46,9 +46,14 @@ CALENDAR_JS = r"""
       if (!/accesstoken/i.test(k)) continue;
       let v; try { v = JSON.parse(localStorage.getItem(k)); } catch (e) { continue; }
       if (!v || !v.secret || !v.target) continue;
-      const scopes = v.target.toLowerCase();
-      if (!scopes.includes('graph.microsoft.com/' + want.toLowerCase())
-          && !(scopes.includes('graph.microsoft.com') && scopes.includes(want.toLowerCase()))) continue;
+      // Which service a session is for is in its own claims (aud). Teams stopped writing
+      // "graph.microsoft.com/" in front of the permissions (seen Nov 2026), and matching
+      // on that text silently stopped finding any session — the timetable went empty.
+      let aud = '';
+      try { aud = JSON.parse(atob(v.secret.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).aud || ''; }
+      catch (e) { continue; }
+      if (!/graph\.microsoft\.com|00000003-0000-0000-c000-000000000000/i.test(aud)) continue;
+      if (!v.target.toLowerCase().includes(want.toLowerCase())) continue;
       const exp = Number(v.expiresOn || v.expires_on || 0);
       if (exp > expires) { expires = exp; token = v.secret; }   // the freshest one
     }
@@ -75,6 +80,81 @@ CALENDAR_JS = r"""
     where: (e.location && e.location.displayName) || '',
     cancelled: !!e.isCancelled, all_day: !!e.isAllDay, online: !!e.isOnlineMeeting
   }))});
+})()
+"""
+
+
+# Runs in the Teams page too: class channels and group chats, for the homework and
+# announcements that are posted only there (seen: oral exam booking in "Spanish Year 1
+# chat", the BCom session schedule in the class channel). Same rules as above — GET only,
+# the session never leaves the page. And three more, because these are other people's
+# messages:
+#   * no 1:1 chats and no meeting chats. Only channels the person follows (Teams leaves the
+#     ones they hid — the other classes' channels — out of this list), team General
+#     channels, and group chats that have a name.
+#   * no names: who wrote a message is never read. E-mail addresses and phone numbers are
+#     blanked in the page, before anything comes out.
+#   * short messages are dropped ("We are in HA504", "bye"); what is left is mostly what
+#     teachers post.
+CHATS_JS = r"""
+(async () => {
+  let token = null, expires = 0;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!/accesstoken/i.test(k)) continue;
+      let v; try { v = JSON.parse(localStorage.getItem(k)); } catch (e) { continue; }
+      if (!v || !v.secret) continue;
+      let aud = '';
+      try { aud = JSON.parse(atob(v.secret.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).aud || ''; }
+      catch (e) { continue; }
+      if (aud !== 'https://ic3.teams.office.com') continue;
+      const exp = Number(v.expiresOn || v.expires_on || 0);
+      if (exp > expires) { expires = exp; token = v.secret; }
+    }
+  } catch (e) { return JSON.stringify({ok: false, reason: 'storage', message: String(e).slice(0, 120)}); }
+  if (!token) return JSON.stringify({ok: false, reason: 'no_token', host: location.host});
+  const H = {headers: {Authorization: 'Bearer ' + token}};
+  const since = Date.now() - %(DAYS)d * 864e5;
+  const clean = h => String(h || '')
+    .replace(/<br\s*\/?>|<\/p>|<\/div>|<\/li>|<\/tr>/gi, '\n').replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[e-mail]')
+    .replace(/\+?\d[\d ()-]{7,}\d/g, '[number]')
+    .replace(/[ \t]+/g, ' ').replace(/\n(?: ?\n)+/g, '\n').trim();
+  const out = [];
+  let region = 'emea', list = null;
+  for (const r of ['emea', 'amer', 'apac']) {
+    const res = await fetch(`${location.origin}/api/chatsvc/${r}/v1/users/ME/conversations?view=msnp24Equivalent&pageSize=100`, H);
+    if (res.ok) { region = r; list = (await res.json()).conversations || []; break; }
+  }
+  if (!list) { token = null; return JSON.stringify({ok: false, reason: 'chats', host: location.host}); }
+  for (const c of list) {
+    const tp = c.threadProperties || {};
+    const topic = tp.topic || tp.spaceThreadTopic || '';
+    const kind = tp.threadType || '';
+    if (!(kind === 'topic' || kind === 'space' || (kind === 'chat' && topic))) continue;
+    const last = Date.parse((c.lastMessage || {}).composetime || '') || 0;
+    if (last < since) continue;
+    const res = await fetch(`${location.origin}/api/chatsvc/${region}/v1/users/ME/conversations/`
+      + `${encodeURIComponent(c.id)}/messages?view=msnp24Equivalent&pageSize=60`, H);
+    if (!res.ok) continue;
+    const msgs = [];
+    for (const m of ((await res.json()).messages || [])) {
+      if (!/^(Text|RichText\/Html)$/.test(m.messagetype || '')) continue;
+      const t = Date.parse(m.composetime || '') || 0;
+      if (t < since) continue;
+      const text = clean(m.content);
+      const subject = clean((m.properties || {}).subject);
+      if ((subject + text).length < %(MIN)d) continue;
+      msgs.push({id: String(m.id || ''), time: m.composetime, subject: subject.slice(0, 200),
+                 text: text.slice(0, 2500)});
+    }
+    if (msgs.length) out.push({id: c.id, topic, kind, messages: msgs.reverse()});
+  }
+  token = null;
+  return JSON.stringify({ok: true, conversations: out});
 })()
 """
 
@@ -153,6 +233,36 @@ def fetch(days=14):
                        "start": to_local(e["start"]), "end": to_local(e["end"]),
                        "all_day": e["all_day"], "online": e["online"]})
     return {"ok": True, "events": events}
+
+
+def fetch_messages(days=30, min_chars=80, mine=None):
+    """Recent posts in the person's class channels and named group chats, without names.
+    Conversations for another language class are left out (coursework.for_other_language)."""
+    import coursework                                    # noqa: PLC0415
+    cdp.ensure_session_tab()
+    if not cdp.is_up():
+        return {"ok": False, "reason": "chrome", "message": "Could not start the browser."}
+    tab = _teams_tab()
+    if not tab:
+        return {"ok": False, "reason": "login",
+                "message": "Teams is waiting for a sign-in. Open the sign-in window."}
+    js = CHATS_JS % {"DAYS": int(days), "MIN": int(min_chars)}
+    res = {}
+    for attempt in range(3):
+        tab = _teams_tab(wait=10) or tab
+        try:
+            res = json.loads(cdp.evaluate(tab, js, timeout=120) or "{}")
+        except Exception as e:                                   # noqa: BLE001
+            res = {"ok": False, "reason": "evaluate", "message": str(e)[:160]}
+        if res.get("ok") or res.get("reason") not in ("no_token", "evaluate"):
+            break
+        time.sleep(4 + 2 * attempt)
+    if not res.get("ok"):
+        res.setdefault("message", "Could not read the Teams chats.")
+        return res
+    res["conversations"] = [c for c in res["conversations"]
+                            if not coursework.for_other_language(c["topic"], "", mine)]
+    return res
 
 
 def run(dry_run=False, days=14):

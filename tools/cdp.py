@@ -404,8 +404,12 @@ async def _browser_close(ws_url):
 
 async def _eval(ws_url, expression, timeout):
     import websockets
+    # No keepalive pings: while a long script runs (the full course crawl takes about a
+    # minute) the tab can answer a ping late, and the library then drops the connection
+    # with "no close frame received or sent" — the crawl failed every time Teams was open
+    # in the same profile. The read timeout below is the guard instead.
     async with websockets.connect(ws_url, max_size=64 * 1024 * 1024,
-                                  open_timeout=timeout) as ws:
+                                  open_timeout=timeout, ping_interval=None) as ws:
         await ws.send(json.dumps({
             "id": 1,
             "method": "Runtime.evaluate",

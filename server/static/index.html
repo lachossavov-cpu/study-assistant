@@ -72,7 +72,7 @@
     button, .tab, .filebtn { min-height: 44px; }      /* a thumb, not a mouse pointer */
     .task-actions button { padding: 10px 13px; }
     .tabs { gap: 14px; overflow-x: auto; }
-    .askrow input, .field input, .field textarea { font-size: 16px; }  /* iOS zooms below 16 */
+    .askrow input, .field input, .field textarea, .field select { font-size: 16px; }  /* iOS zooms below 16 */
   }
   @media (max-width: 420px) {
     main { padding: 12px; gap: 12px; } .panel { padding: 12px; }
@@ -85,13 +85,13 @@
              letter-spacing: 0; min-width: 38px; }
   .field { display: flex; flex-direction: column; gap: 5px; font-size: 10px;
            letter-spacing: .16em; color: var(--muted); text-transform: uppercase; }
-  .field input, .field textarea {
+  .field input, .field textarea, .field select {
     background: #04070d; color: var(--text); border: 1px solid var(--line);
     padding: 10px 12px; font-family: var(--mono); font-size: 13px; letter-spacing: 0;
     text-transform: none;
   }
   .field textarea { min-height: 64px; resize: vertical; line-height: 1.5; }
-  .field input:focus, .field textarea:focus { outline: none; border-color: var(--cyan-dim); }
+  .field input:focus, .field textarea:focus, .field select:focus { outline: none; border-color: var(--cyan-dim); }
   .form-box { overflow: auto; }
   .form-box .modal-actions { flex-wrap: wrap; }
   .step { border: 1px solid var(--line); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
@@ -457,6 +457,8 @@
       <input id="su-name" maxlength="24" autocomplete="off" spellcheck="false"></label>
     <label class="field"><span id="su-l-addr"></span>
       <input id="su-addr" maxlength="24" autocomplete="off" spellcheck="false"></label>
+    <label class="field"><span id="su-l-flang"></span>
+      <select id="su-flang"></select></label>
     <div class="step">
       <label class="field"><span id="su-l-url"></span>
         <input id="su-url" autocomplete="off" spellcheck="false" inputmode="url"></label>
@@ -588,6 +590,8 @@ const I18N = {
       + 'This report is from the last check, not from now.',
     suTitle: 'Set up your assistant', suName: 'What is your assistant called?',
     suAddr: 'How should it address you? (optional — e.g. sir, boss, your name)',
+    suFlang: 'Which foreign language do you take? Homework for the other language groups is left out.',
+    suFlangNone: 'Not sure / show all',
     suUrl: 'Your Brightspace address',
     suBsText: '1. Open the sign-in window and log in with your school account — the password goes to your school, never to this app. 2. Come back and find your courses. 3. Tick the ones to follow.',
     suLogin: '1 · Open sign-in window', suFind: '2 · Find my courses',
@@ -623,6 +627,12 @@ const I18N = {
     noBriefFound: 'No brief was found next to this folder in Brightspace — open it there to read what is asked.',
     noDeadlineGroup: (n) => `No deadline (${n})`,
     resitGroup: (n) => `Resits — only if you need them (${n})`,
+    olderGroup: (n) => `Older homework and tasks (${n})`,
+    syncNewItems: (n, t) => `${n} new from Brightspace: ${t}`,
+    pagesDone: (n, c) => `Read the course pages of ${c}: ${n} thing${n === 1 ? '' : 's'} to do added.`,
+    pagesFailed: (c, why) => `Could not read the course pages of ${c}: ${why}`,
+    teamsDone: n => `Read your Teams channels and chats: ${n} thing${n === 1 ? '' : 's'} to do added.`,
+    teamsFailed: why => `Could not read your Teams chats: ${why}`,
     syncSubmitted: (t) => `Handed in on Brightspace, so marked done: ${t}`,
     briefsWriting: 'Writing summaries and steps for new assignments…',
     briefsDone: (n) => `Summaries and steps ready for ${n} assignment${n === 1 ? '' : 's'}.`,
@@ -635,8 +645,8 @@ const I18N = {
     teamsFailed: (m) => `Could not read Teams: ${m}`,
     teamsLogin: 'Teams needs a fresh sign-in.',
     schedToday: 'Today', schedTomorrow: 'Tomorrow', schedOnline: 'online',
-    suTeams: 'Teams timetable (optional)',
-    suTeamsText: 'Also show your classes from the Teams calendar. It reads your timetable only — nothing is ever sent, posted or changed in Teams. Sign in with the same button above; the first time, a Teams tab may open to finish signing in.',
+    suTeams: 'Teams (optional)',
+    suTeamsText: 'Reads your Teams timetable, and the posts in your class channels and named group chats (e.g. your language class chat) for homework and announcements. Private 1:1 chats are never read. The posts are sent without anyone’s name to the app’s summary service and to Anthropic (Claude), which picks out what you have to do. Nothing is ever sent, posted or changed in Teams. Sign in with the same button above; the first time, a Teams tab may open to finish signing in.',
     suTeamsOn: 'Teams: ON — switch off', suTeamsOff: 'Teams: OFF — switch on',
   },
   bg: {
@@ -715,6 +725,8 @@ const I18N = {
       + 'Този репорт е от последната проверка, не от сега.',
     suTitle: 'Настрой асистента си', suName: 'Как се казва асистентът ти?',
     suAddr: 'Как да се обръща към теб? (по желание — напр. сър, шефе, името ти)',
+    suFlang: 'Кой чужд език учиш? Домашните на другите езикови групи не се показват.',
+    suFlangNone: 'Не знам / покажи всички',
     suUrl: 'Адресът на твоя Brightspace',
     suBsText: '1. Отвори прозореца за вход и влез с училищния си акаунт — паролата отива при училището, никога в това приложение. 2. Върни се и намери курсовете си. 3. Отметни тези, които да следи.',
     suLogin: '1 · Отвори прозореца за вход', suFind: '2 · Намери курсовете ми',
@@ -750,6 +762,12 @@ const I18N = {
     noBriefFound: 'До тази папка в Brightspace не е намерено задание — отвори я там, за да видиш какво се иска.',
     noDeadlineGroup: (n) => `Без срок (${n})`,
     resitGroup: (n) => `Поправки — само ако ти трябват (${n})`,
+    olderGroup: (n) => `По-стари домашни и задачи (${n})`,
+    syncNewItems: (n, t) => `${n} нови от Brightspace: ${t}`,
+    pagesDone: (n, c) => `Прочетох страниците на ${c}: добавени ${n} неща за правене.`,
+    pagesFailed: (c, why) => `Не успях да прочета страниците на ${c}: ${why}`,
+    teamsDone: n => `Прочетох каналите и чатовете в Teams: добавени ${n} неща за правене.`,
+    teamsFailed: why => `Не успях да прочета чатовете в Teams: ${why}`,
     syncSubmitted: (t) => `Предадено в Brightspace, затова е отбелязано като готово: ${t}`,
     briefsWriting: 'Пиша описания и стъпки за новите задания…',
     briefsDone: (n) => `Описания и стъпки са готови за ${n} задания.`,
@@ -762,8 +780,8 @@ const I18N = {
     teamsFailed: (m) => `Не успях да прочета Teams: ${m}`,
     teamsLogin: 'Teams иска нов вход.',
     schedToday: 'Днес', schedTomorrow: 'Утре', schedOnline: 'онлайн',
-    suTeams: 'Разписание от Teams (по желание)',
-    suTeamsText: 'Показвай и часовете си от календара на Teams. Чете само разписанието ти — нищо не се праща, публикува или променя в Teams. Влез със същия бутон горе; първия път може да се отвори таб на Teams, за да довършиш входа.',
+    suTeams: 'Teams (по желание)',
+    suTeamsText: 'Чете разписанието ти в Teams и публикациите в каналите на класа и в именуваните групови чатове (напр. чата на езиковата група) за домашни и съобщения. Личните чатове 1:1 никога не се четат. Публикациите се пращат без ничие име на услугата за обобщения и на Anthropic (Claude), който извлича какво трябва да направиш. В Teams нищо не се праща, публикува или променя. Влез със същия бутон горе; първия път може да се отвори таб на Teams, за да довършиш входа.',
     suTeamsOn: 'Teams: ВКЛ — изключи', suTeamsOff: 'Teams: ИЗКЛ — включи',
   },
 };
@@ -913,7 +931,7 @@ const isOverdue = t => t.days_left !== null && t.days_left !== undefined && t.da
 /* A resit whose first attempt was handed in has its own group (beta): it is probably
    not needed, but it is not hidden either — grades are not read, and a failed first
    attempt is exactly when it matters. */
-const covered = t => !!(ui().group_undated && t.resit_covered);
+const covered = t => !!(ui().group_undated && (t.resit_covered || t.old_homework));
 function coveredRows() { return (STATE.tasks || []).filter(covered); }
 function overdueRows() { return (STATE.tasks || []).filter(t => isOverdue(t) && !covered(t)); }
 /* With the Overdue tab on, an overdue task lives there and only there — otherwise it
@@ -1093,6 +1111,7 @@ function renderTasks(focusId) {
       <div class="task-head">
         <span class="task-title">${esc(t.title)}</span>
         ${courseChip(t)}
+        ${t.type && !['assignment', ''].includes(t.type) ? `<span class="chip">${esc(t.type)}</span>` : ''}
         ${t.weight ? `<span class="chip">${esc(String(t.weight).replace(/\s*\([^)]*\)/, ''))}</span>` : ''}
         ${done
           ? `<span class="chip ok">${T('completedOn')} ${esc(stampOf(t.completed) || '')}</span>`
@@ -1134,12 +1153,14 @@ function renderTasks(focusId) {
   if (VIEW === 'active' && ui().group_undated) {
     const dated = rows.filter(t => t.days_left !== null && t.days_left !== undefined);
     const undated = rows.filter(t => t.days_left === null || t.days_left === undefined);
-    const resits = coveredRows();
+    const resits = coveredRows().filter(t => t.resit_covered);
+    const older = coveredRows().filter(t => !t.resit_covered);
     const group = (key, label, list) => list.length ? `<details class="undated" data-group="${key}"
         ${openGroups[key] ? 'open' : ''}><summary>${label}</summary>${list.map(card).join('')}</details>` : '';
     box.innerHTML = dated.map(card).join('')
       + (dated.length ? '' : `<div class="empty">${T('empty')}</div>`)
       + group('resits', T('resitGroup')(resits.length), resits)
+      + group('older', T('olderGroup')(older.length), older)
       + group('undated', T('noDeadlineGroup')(undated.length), undated);
     box.querySelectorAll('details.undated').forEach(det =>
       det.addEventListener('toggle', () => { openGroups[det.dataset.group] = det.open; }));
@@ -1694,6 +1715,7 @@ let SETUP = null, FOUND = null;
 function applyForms() {
   const set = (id, k) => { $(id).textContent = T(k); };
   set('su-title', 'suTitle'); set('su-l-name', 'suName'); set('su-l-addr', 'suAddr');
+  set('su-l-flang', 'suFlang');
   set('su-l-url', 'suUrl'); set('su-bs-text', 'suBsText'); set('su-login', 'suLogin');
   set('su-find', 'suFind'); set('su-save', 'suSave'); set('su-close', 'close');
   set('su-phone-text', 'suPhoneText');
@@ -1721,6 +1743,9 @@ async function openSetup() {
   FOUND = null;
   $('su-name').value = SETUP.name || '';
   $('su-addr').value = SETUP.address || '';
+  $('su-flang').innerHTML = [['', T('suFlangNone')]].concat((SETUP.languages || []).map(l => [l, l]))
+    .map(([v, n]) => `<option value="${esc(v)}">${esc(n)}</option>`).join('');
+  $('su-flang').value = SETUP.language || '';
   $('su-url').value = SETUP.base_url || '';
   $('su-status').textContent = SETUP.browser && !SETUP.browser.found ? T('suNoBrowser') : '';
   paintCourses(SETUP.courses || [], new Set((SETUP.courses || []).map(c => String(c.org_unit_id))));
@@ -1777,7 +1802,7 @@ $('su-save').addEventListener('click', async () => {
     .map(i => ({ org_unit_id: i.value, name: i.dataset.name }));
   if (!courses.length) { $('su-status').textContent = T('suPickOne'); return; }
   try {
-    await saveSetup({ name, address: $('su-addr').value, lang: LANG,
+    await saveSetup({ name, address: $('su-addr').value, lang: LANG, language: $('su-flang').value,
                       base_url: $('su-url').value, courses, teams: teamsWanted,
                       api_version: FOUND ? FOUND.le : null });
     if (teamsWanted) fetch('/api/teams/sync', { method: 'POST' }).catch(() => {});
@@ -2032,6 +2057,14 @@ async function followBriefs() {
       }
       const r = s.result || {};
       const n = (r.written || []).length + (r.stored || []).length;
+      const pg = r.pages || {};
+      if ((pg.added || []).length) log('me', T('pagesDone')((pg.added || []).length,
+        [...(pg.read || []), ...(pg.stored || [])].join(', ') || '?'));
+      (pg.failed || []).forEach(f => log('err', T('pagesFailed')(f.course || '?', f.why || '?')));
+      const tm = r.teams || {};
+      if ((tm.added || []).length) log('me', T('teamsDone')(tm.added.length));
+      if (tm.failed) log('err', T('teamsFailed')(tm.failed));
+      if (((pg.added || []).length || (tm.added || []).length) && !n) await load();
       if (n) { log('me', T('briefsDone')(n)); await load(); }
       (r.failed || []).forEach(f => log('err', T('briefsFailed')(f.title || '?', f.why || '?')));
       return;
@@ -2073,6 +2106,11 @@ async function followAutosync(speakChanges) {
       spoken.push(T('spokenNewFolder')(f.title, spokenDate(f.due)));
     });
     (res.submitted || []).forEach(t => bits.push(T('syncSubmitted')(t)));
+    if ((res.new_items || []).length) {
+      const n = res.new_items.length;
+      bits.push(T('syncNewItems')(n, res.new_items.slice(0, 6).join(' · ') + (n > 6 ? ' …' : '')));
+      spoken.push(T('syncNewItems')(n, res.new_items.slice(0, 3).join(', ')));
+    }
     if (res.briefs === 'started') followBriefs();
     (res.news || []).forEach(n => {
       bits.push(T('syncNews')(n.title));

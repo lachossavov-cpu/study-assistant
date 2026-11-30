@@ -36,7 +36,7 @@ STATIC = ROOT / "server" / "static"
 
 # the program, and nothing that belongs to a person
 PROGRAM_TOOLS = ["paths.py", "tasks.py", "brief.py", "speak.py", "ask.py", "cdp.py",
-                 "autosync.py", "teams.py", "updater.py", "briefs.py"]
+                 "autosync.py", "teams.py", "updater.py", "briefs.py", "coursework.py"]
 # third-party libraries the payload uses. The packager cannot see the payload's imports
 # (it is loaded from files, not compiled in), so each is collected whole.
 SHELL_LIBS = ["fastapi", "starlette", "uvicorn", "pydantic", "pydantic_core", "anyio",
@@ -66,10 +66,12 @@ FIRST RUN
 
 GOOD TO KNOW
   - Your tasks, courses, timetable and notes stay on your computer.
-    Two things leave it: the text being read aloud (to Microsoft's voice
-    service), and each assignment's documents, which go to the app's summary
-    service and to Anthropic (Claude) to write the summary and steps. Nothing
-    about you goes with them. To switch summaries off, set
+    What leaves it: the text being read aloud (to Microsoft's voice service);
+    each assignment's documents and the course pages, which go to the app's
+    summary service and to Anthropic (Claude) to write the summary and steps;
+    and, if you switch Teams on, the posts in your class channels and named
+    group chats (never 1:1 chats, never anyone's name), to find homework and
+    announcements. To switch summaries off, set
     "features": {{"briefs": false}} in config.json.
   - It updates itself. When it starts it looks for a newer version on the project's
     GitHub page, downloads it, and uses it the next time you open the app. You do not

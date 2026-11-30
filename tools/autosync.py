@@ -19,6 +19,7 @@ the session needs renewing — `python tools/cdp.py login` opens a window for th
 """
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -32,6 +33,11 @@ import tasks as tasks_mod       # noqa: E402
 
 ROOT = paths.HOME
 RAW = ROOT / "data" / "raw"
+PAGES = ROOT / "data" / "pages.json"
+# The crawl reads every content page and checklist of every course: about a minute in a
+# foreground tab, several when Chrome throttles it as a background tab (Teams open in
+# front). 60 s used to be plenty for folders alone and then failed every run.
+EVAL_TIMEOUT = 300
 
 # One round trip. Every endpoint the sync needs, returned as one compact JSON string —
 # a separate evaluate() per endpoint would mean a fresh websocket each time.
@@ -49,12 +55,13 @@ FETCH_JS = r"""
     .replace(/<[^>]+>/g,' ')
     .replace(/&nbsp;|&#160;/g,' ').replace(/&amp;/g,'&')
     .replace(/&#39;|&rsquo;/g,"'").replace(/&quot;|&ldquo;|&rdquo;/g,'"')
-    .replace(/[ \t]+/g,' ').replace(/\n\s*\n+/g,'\n').trim();
+    .replace(/\r/g,'').replace(/[ \t]+/g,' ').replace(/\n(?: ?\n)+/g,'\n').trim();
 
   // Every followed course, flattened into one list per kind with the course id on each
   // row. A 401/403 on any of them means the session is gone and is reported as such; any
   // other error (a course with no dropbox tool answers 404) just skips that course.
   let folders = [], grades = [], quizzes = [], news = [], denied = null;
+  const pages = [], checklists = [];
   const skipped = [], toc = {};
   // The latest moment I handed something in to this folder, or null. A group folder
   // answers with the group's entry, which is what counts for a group assignment.
@@ -84,15 +91,58 @@ FETCH_JS = r"""
     const t = await g(`/d2l/api/le/${V}/${OU}/content/toc`);
     if (t && Array.isArray(t.Modules)) {
       const rows = [];
-      const walk = (m, path) => {
+      // Every section and every page is READ, not just listed. Requirements and dates are
+      // often only written there — "Pay 30 Euros before 10 September", Osiris
+      // registration — and a student finds them by opening each tab in turn.
+      const htmlPages = [];
+      const walk = (m, path, names) => {
         const here = path.concat([m.ModuleId]);
-        for (const x of (m.Topics || [])) rows.push({id: x.TopicId, title: x.Title,
-          type: x.TypeIdentifier, item: x.ToolItemId, hidden: !!x.IsHidden, path: here,
-          url: x.Url, mod: x.LastModifiedDate});
-        for (const s of (m.Modules || [])) walk(s, here);
+        const trail = names.concat([m.Title]);
+        const text = strip(m.Description && (m.Description.Html || m.Description.Text));
+        if (text && !m.IsHidden) pages.push({ou: OU, id: 'm' + m.ModuleId, title: m.Title,
+          path: trail.join(' / '), text: text.slice(0, 6000), mod: m.LastModifiedDate || ''});
+        for (const x of (m.Topics || [])) {
+          rows.push({id: x.TopicId, title: x.Title,
+            type: x.TypeIdentifier, item: x.ToolItemId, hidden: !!x.IsHidden, path: here,
+            url: x.Url, mod: x.LastModifiedDate});
+          const ext = ((x.Url || '').split('?')[0].split('.').pop() || '').toLowerCase();
+          if (x.TypeIdentifier === 'File' && /^html?$/.test(ext) && !x.IsHidden) {
+            htmlPages.push({id: x.TopicId, title: x.Title, path: trail.concat([x.Title]).join(' / '),
+                            mod: x.LastModifiedDate || ''});
+          }
+        }
+        for (const s of (m.Modules || [])) walk(s, here, trail);
       };
-      t.Modules.forEach(m => walk(m, []));
+      t.Modules.forEach(m => walk(m, [], []));
       toc[OU] = rows;
+      for (const p of htmlPages.slice(0, 80)) {
+        try {
+          const r = await fetch(`/d2l/api/le/${V}/${OU}/content/topics/${p.id}/file`, {credentials: 'include'});
+          if (!r.ok) continue;
+          // A page can be megabytes (an image pasted into it as base64). Cut it first:
+          // the clean-up below on a whole one froze the tab, and every later check with it.
+          const html = (await r.text()).slice(0, 300000);
+          const text = strip(html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' '));
+          if (text) pages.push({ou: OU, id: 't' + p.id, title: p.title, path: p.path,
+                                text: text.slice(0, 6000), mod: p.mod});
+        } catch (e) { /* one unreadable page must not stop the rest */ }
+      }
+    }
+    // Checklists: the Spanish homework lives here ("Para lunes 30 de noviembre"), with no
+    // due date anywhere else in the API — not in folders, not in Work To Do.
+    const cls = await g(`/d2l/api/le/${V}/${OU}/checklists/`);
+    for (const c of ((cls && cls.Objects) || [])) {
+      const cats = await g(`/d2l/api/le/${V}/${OU}/checklists/${c.ChecklistId}/categories/`);
+      const items = [];
+      for (const cat of (Array.isArray(cats) ? cats : ((cats && cats.Objects) || []))) {
+        const it = await g(`/d2l/api/le/${V}/${OU}/checklists/${c.ChecklistId}/categories/${cat.CategoryId}/items/`);
+        for (const i of (Array.isArray(it) ? it : ((it && it.Objects) || []))) {
+          items.push({name: strip(i.Name), text: strip(i.Description && (i.Description.Html || i.Description.Text)),
+                      due: i.DueDate || null});
+        }
+      }
+      checklists.push({ou: OU, id: c.ChecklistId, name: strip(c.Name),
+        text: strip(c.Description && (c.Description.Html || c.Description.Text)).slice(0, 4000), items});
     }
     const gr = await g(`/d2l/api/le/${V}/${OU}/grades/`);
     if (Array.isArray(gr)) grades = grades.concat(gr.map(i => ({
@@ -110,7 +160,18 @@ FETCH_JS = r"""
   return JSON.stringify({
     host: location.host,
     fetched: new Date().toISOString(),
-    folders: denied || folders, grades, quizzes, news, skipped, toc
+    folders: denied || folders, grades, quizzes, news, skipped, toc, pages, checklists,
+    // Brightspace's own "Work To Do": discussions, quizzes, surveys and content with a
+    // date, from every course. Folders were all the app read before, and it missed these.
+    worktodo: await (async () => {
+      if (denied) return [];
+      const now = Date.now(), d = n => new Date(now + n * 864e5).toISOString();
+      const r = await g(`/d2l/api/le/${V}/content/myItems/?orgUnitIdsCSV=${OUS.join(',')}`
+                        + `&startDateTime=${d(-45)}&endDateTime=${d(240)}`);
+      return ((r && r.Objects) || []).map(x => ({ou: String(x.OrgUnitId), id: x.ItemId,
+        title: strip(x.ItemName), type: x.ActivityType, due: x.DueDate || x.EndDate || null,
+        url: x.ItemUrl || '', done: x.IsCompleted === true}));
+    })()
   });
 })()
 """
@@ -294,7 +355,7 @@ def _evaluate_settled(tgt, js):
     for attempt in range(3):
         live = cdp.find(cdp.bs_host()) or cdp.find("login.") or tgt
         try:
-            raw = cdp.evaluate(live, js, timeout=60)
+            raw = cdp.evaluate(live, js, timeout=EVAL_TIMEOUT)
             break
         except Exception as e:                                   # noqa: BLE001
             err = e
@@ -613,6 +674,7 @@ def run(dry_run=False, lang="en"):
         "news": [{"title": n["title"], "when": n["when"]} for n in news],
         "queued": None,
         "submitted": [],
+        "new_items": [],
         "dry_run": dry_run,
     }
     if dry_run:
@@ -632,6 +694,22 @@ def run(dry_run=False, lang="en"):
         db["tasks"].append(t)
     # after the new ones are in, so a folder found already handed in is closed straight away
     result["submitted"] = refresh_auto(data, db)
+    # Checklists (the Spanish homework) and Work To Do (discussions, quizzes, dated
+    # content) — everything that asks for work, not only hand-in folders.
+    import coursework                                     # noqa: PLC0415
+    names = {c["org_unit_id"]: c["name"] for c in cdp.courses()}
+    added, refreshed = coursework.merge(db, coursework.collect(data, cdp.base_url(), names),
+                                        tasks_mod.now())
+    result["new_items"] = added
+    # The text of every section and page, for the summary service to read
+    # (tools/briefs.py → ensure_page_tasks). Kept apart: it is large and changes rarely.
+    try:
+        tmp = PAGES.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"fetched": tasks_mod.now(), "pages": data.get("pages") or []},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, PAGES)
+    except OSError:
+        pass
 
     # Announcements are kept as they are. Nothing here interprets them — a person reads
     # them in the News tab. Newest first, capped, and never added twice.

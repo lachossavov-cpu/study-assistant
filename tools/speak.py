@@ -97,32 +97,106 @@ def chunks(text: str, size: int = CHUNK):
     return parts or [text[:size]]
 
 
-async def stream_synth(text, voice: str, rate: str, volume: str = "+0%", pitch: str = "+0Hz"):
-    """Yield MP3 bytes as the voice service produces them.
+PIECE = 300          # characters per piece synthesised on its own
+PARALLEL = 3         # pieces synthesised at the same time
+# Measured 30 Nov 2026: the service refused the same sentence for about a minute, then
+# took it. Three quick retries (0.8 s, 1.6 s) gave up inside that window.
+RETRIES = 4
 
-    edge-tts delivers at roughly the speed the text is spoken — a fifty-second answer
-    takes about fifty seconds to synthesise. Waiting for the whole file meant staring at
-    a silent dashboard for that entire time. MP3 frames are self-contained, so the
-    browser can start playing the first ones while the rest are still arriving.
+# a piece with nothing to say ("." or "—") makes the voice service answer "no audio"
+_SPEAKABLE = re.compile(r"\w")
+
+
+# A refusal takes about 3 s to arrive, and the refusals come in spells. So after one,
+# answers for the next quarter of an hour start on the fallback voice straight away.
+FALLBACK_FOR_S = 15 * 60
+# a 300-character piece takes about 1.5 s; one that is not done in this long is not coming
+PIECE_TIMEOUT_S = 6
+_REFUSED_AT = {}                    # voice -> time.monotonic() of its last refusal
+
+
+def _usable(voice: str) -> str:
+    import time                                          # noqa: PLC0415
+    at = _REFUSED_AT.get(voice)
+    return fallback_voice(voice) if at and time.monotonic() - at < FALLBACK_FOR_S else voice
+
+
+def fallback_voice(voice: str) -> str:
+    """en-US-AndrewMultilingualNeural → en-US-AndrewNeural; any other voice stays."""
+    return voice.replace("MultilingualNeural", "Neural") if "MultilingualNeural" in voice else voice
+
+
+async def _piece(part, voice, rate, volume, pitch, sem, state=None):
+    """One piece, whole. Retried when the service answers with no audio, which it does
+    now and then under load; a real refusal (403) is raised at once.
+
+    The multilingual voices are the ones that refuse: measured 30 Nov 2026,
+    AndrewMultilingual refused 11 of 16, plain Andrew 8 of 8 fine. Waiting it out cost
+    1+2+4 s per piece — 172 s for a long answer. So one refusal switches this whole answer
+    (`state`, shared by its pieces) to the same speaker without "Multilingual": a Dutch
+    name read a little worse beats a voice that stops.
     """
-    for part in chunks(text):
-        comm = edge_tts.Communicate(part, voice, rate=rate, volume=volume, pitch=pitch)
-        async for msg in comm.stream():
-            if msg["type"] == "audio":
-                yield msg["data"]
+    state = state if state is not None else {}
+    async with sem:
+        for attempt in range(RETRIES):
+            buf = bytearray()
+            v = state.get("voice") or voice
+            async def one():
+                comm = edge_tts.Communicate(part, v, rate=rate, volume=volume, pitch=pitch)
+                async for msg in comm.stream():
+                    if msg["type"] == "audio":
+                        buf.extend(msg["data"])
+            try:
+                # a refusal does not always come back as one: some just hang
+                await asyncio.wait_for(one(), PIECE_TIMEOUT_S)
+                return bytes(buf)
+            except (edge_tts.exceptions.NoAudioReceived, asyncio.TimeoutError):
+                if attempt == RETRIES - 1:
+                    raise
+                if fallback_voice(v) != v:
+                    import time                          # noqa: PLC0415
+                    _REFUSED_AT[voice] = time.monotonic()
+                    state["voice"] = fallback_voice(v)       # straight away, no wait
+                    continue
+                await asyncio.sleep(2 ** attempt)          # 1, 2, 4 s
+    return b""
+
+
+async def stream_synth(text, voice: str, rate: str, volume: str = "+0%", pitch: str = "+0Hz"):
+    """Yield MP3 bytes, in order, fast enough that playback never runs dry.
+
+    The voice service no longer keeps up with speech. Measured on a real 1150-character
+    brief: 92 s of audio took 179 s to arrive (0.53x real time) with gaps of up to 14 s,
+    so the player kept catching up with it and the voice stuttered and broke off.
+
+    So the text is cut into short pieces at sentence boundaries, and a few are
+    synthesised at once, ahead of where the listener is. Measured on the same brief:
+    first sound after 1.9 s instead of 5.2 s, and no silence at all while it plays.
+    Each piece is a complete set of MP3 frames, so they play back to back as one stream.
+
+    Pieces are yielded strictly in order; a listener who stops cancels the rest.
+    """
+    sem = asyncio.Semaphore(PARALLEL)
+    parts = [p for p in chunks(text, PIECE) if _SPEAKABLE.search(p)]
+    state = {"voice": _usable(voice)}            # the voice this answer actually uses
+    tasks = [asyncio.create_task(_piece(p, voice, rate, volume, pitch, sem, state)) for p in parts]
+    try:
+        for t in tasks:
+            data = await t
+            if data:
+                yield data
+    finally:
+        for t in tasks:
+            t.cancel()
 
 
 async def synth(text, out: Path, voice: str, rate: str, volume: str, pitch: str):
     out.parent.mkdir(parents=True, exist_ok=True)
     written = 0
     with out.open("wb") as fh:
-        for i, part in enumerate(chunks(text), 1):
-            comm = edge_tts.Communicate(part, voice, rate=rate, volume=volume, pitch=pitch)
-            async for msg in comm.stream():
-                if msg["type"] == "audio":
-                    fh.write(msg["data"])
-                    written += len(msg["data"])
-            print(f"  chunk {i} ok ({len(part)} chars)", file=sys.stderr)
+        async for data in stream_synth(text, voice, rate, volume, pitch):
+            fh.write(data)
+            written += len(data)
     if written == 0:
         raise RuntimeError("no audio produced")
     return written

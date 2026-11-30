@@ -221,6 +221,7 @@ def task_view(t, lang, course_names=None):
         "source_url": t.get("source_url", ""),
         "submitted_at": t.get("submitted_at"),
         "resit_covered": t.get("resit_covered"),
+        "old_homework": bool(t.get("old_homework")),
         "notes": t.get("notes", ""),
         "estimate_h": t.get("estimate_h"),
         "flags": t.get("flags", []),
@@ -1446,6 +1447,12 @@ class SetupIn(BaseModel):
     courses: list[dict] | None = None
     api_version: str | None = None
     teams: bool | None = None
+    language: str | None = None          # the foreign language class, "" = show all
+
+
+def coursework_mod():
+    import coursework                                 # noqa: PLC0415
+    return coursework
 
 
 @app.get("/api/setup")
@@ -1462,6 +1469,8 @@ def setup_status():
         "courses": followed_courses(),
         "ai": ai_on(),
         "teams": teams_on(),
+        "language": coursework_mod().my_language(),
+        "languages": list(coursework_mod().LANGUAGES),
         "browser": {"found": bool(cdp.chrome_binary()),
                     "up": cdp.is_up() if autosync_enabled() else False},
         "feedback": {"email": bool(c.get("feedback", {}).get("email")),
@@ -1518,6 +1527,10 @@ def setup_save(body: SetupIn, request: Request):
         c.setdefault("course", {})["api_version"] = body.api_version
     if body.teams is not None:
         c.setdefault("teams", {})["enabled"] = bool(body.teams)
+    if body.language is not None:
+        if body.language and body.language not in coursework_mod().LANGUAGES:
+            raise HTTPException(400, "unknown language")
+        c.setdefault("profile", {})["language"] = body.language
     paths.write_config(c)
     return setup_status()
 

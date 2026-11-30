@@ -42,6 +42,12 @@ class Fake:
     mode = "ok"          # ok | refuse | reject_fallback
 
 
+EXTRACT = {"tasks": [
+    {"title": "Register for the resit in Osiris", "due": "2026-12-01", "summary": "Resits need registration.",
+     "steps": ["Open Osiris", "Register" + chr(10) + "for the resit"], "source": "Osiris registration"},
+    {"title": "Pay for the Boarding Week", "due": "10 September", "summary": "Pay 30 euros.", "steps": [],
+     "source": "Pay 30 Euros"}]}
+
 BRIEF = {"summary": "Write a market profile.", "steps": ["Read the brief", "Collect data\nfrom sources"],
          "watch_out": ["No sources costs points"], "hand_in": "One PDF in the dropbox."}
 
@@ -83,8 +89,9 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
                 return self._send(400, {"type": "error", "error": {"type": "invalid_request_error",
                                                                     "message": "fallbacks: not supported here"}})
             stop = "refusal" if Fake.mode == "refuse" else "end_turn"
+            answer = EXTRACT if str(req.get("system", "")).startswith("You read the pages") else BRIEF
             return self._send(200, {"id": "msg_1", "type": "message", "role": "assistant", "model": req["model"],
-                                    "content": [{"type": "text", "text": json.dumps(BRIEF)}],
+                                    "content": [{"type": "text", "text": json.dumps(answer)}],
                                     "stop_reason": stop, "stop_sequence": None,
                                     "usage": {"input_tokens": 10, "output_tokens": 10}})
         self._send(404, {})
@@ -134,7 +141,7 @@ def main():
     shutil.rmtree(work, ignore_errors=True)
     (HERE / ".dev.vars").write_text(
         f"ANTHROPIC_API_KEY=test-key\nTICKET_SECRET=test-secret\n"
-        f"ANTHROPIC_BASE_URL=http://127.0.0.1:{api_port}\nPER_IP_LIMIT=3\nDAILY_LIMIT=50\n", encoding="utf-8")
+        f"ANTHROPIC_BASE_URL=http://127.0.0.1:{api_port}\nPER_IP_LIMIT=5\nDAILY_LIMIT=50\n", encoding="utf-8")
     log = open(HERE / ".test-wrangler.log", "w", encoding="utf-8")
     wr = subprocess.Popen(["npx.cmd", "wrangler", "dev", "--port", str(worker_port), "--ip", "127.0.0.1",
                            "--persist-to", str(work), "--show-interactive-dev-session=false"],
@@ -212,6 +219,28 @@ def main():
         check("a refusal is reported, not stored", s == 422 and call(base, f"/brief?key={'c' * 64}")[0] == 404, (s, j))
 
         Fake.mode = "ok"
+        pages = {"key": "e" * 64, "course": "COI", "today": "2026-11-30", "known": ["Group Report - Sit"],
+                 "pages": [{"title": "Osiris registration", "path": "WP / Osiris registration",
+                            "text": "Register for resits in Osiris before 1 December."}]}
+        before = len(Fake.messages)
+        s, j = call(base, "/extract", "POST", json.dumps(pages).encode(), {"content-type": "application/json"})
+        check("course pages are read into tasks", s == 200 and j["tasks"][0]["title"].startswith("Register"), (s, j))
+        check("...steps one line each", j["tasks"][0]["steps"] == ["Open Osiris", "Register for the resit"], j["tasks"][0])
+        check("...a date not in YYYY-MM-DD form is dropped, not guessed", j["tasks"][1]["due"] == "", j["tasks"][1])
+        m = Fake.messages[-1]["body"]
+        check("...known items are passed so they are not repeated", "Group Report - Sit" in m["messages"][0]["content"])
+        s, j = call(base, "/extract", "POST", json.dumps(pages).encode(), {"content-type": "application/json"})
+        s2, _ = call(base, f"/extract?key={'e' * 64}")
+        check("...stored once, never paid for twice", len(Fake.messages) == before + 1 and s == 200 and s2 == 200,
+              len(Fake.messages) - before)
+        chats = {"key": "f" * 64, "course": "Microsoft Teams", "today": "2026-11-30", "known": [],
+                 "note": "The student takes Spanish as their foreign language.",
+                 "pages": [{"title": "Spanish Year 1 chat", "path": "Teams / group chat / Spanish Year 1 chat",
+                            "text": "[2026-11-27] Book your oral exam slot by Friday."}]}
+        s, j = call(base, "/extract", "POST", json.dumps(chats).encode(), {"content-type": "application/json"})
+        m = Fake.messages[-1]["body"]
+        check("...the note about the student (language class) reaches the reading",
+              s == 200 and "About the student: The student takes Spanish" in m["messages"][0]["content"], (s, j))
         _, up4 = call(base, "/upload", "POST", *(lambda b, c: (b, {"content-type": c}))(*multipart("d.txt", b"four", "text/plain")))
         s, j = call(base, "/brief", "POST", json.dumps({"key": "d" * 64, "title": "Four",
                     "tickets": [{"ticket": up4["ticket"]}]}).encode(), {"content-type": "application/json"})
