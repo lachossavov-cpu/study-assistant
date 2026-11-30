@@ -1489,6 +1489,29 @@ def test_multi_course():
         return "нови съобщения → задачи; прочетеното не се праща втори път; бележка за езика"
     check("Teams каналите и чатовете се четат в задачи — срещу фалшива услуга", teams_against_fake_service)
 
+    def report_reads_chats_now():
+        """Репорт/↻ четат чатовете веднага; обикновената проверка чака 6-часовия часовник."""
+        import teams as teams_mod
+        from datetime import datetime
+        keep = (teams_mod.enabled, teams_mod.fetch_messages, briefs._seen_path)
+        calls = []
+        teams_mod.enabled = lambda: True
+        teams_mod.fetch_messages = lambda **k: calls.append(1) or {"ok": True, "conversations": []}
+        briefs._seen_path = lambda: TMP / "teams_seen_clock.json"
+        briefs._save_seen({"read_at": datetime.now().isoformat(timespec="seconds"), "ids": []})
+        try:
+            _, quiet = briefs.teams_tasks_for({"tasks": []}, base="http://127.0.0.1:9")
+            _, pressed = briefs.teams_tasks_for({"tasks": []}, base="http://127.0.0.1:9", force=True)
+        finally:
+            teams_mod.enabled, teams_mod.fetch_messages, briefs._seen_path = keep
+        eq(quiet["skipped"], "read recently", "обикновена проверка: ")
+        eq((pressed["skipped"], len(calls)), (None, 1), "натиснат Репорт: ")
+        import inspect
+        src = inspect.getsource(briefs.run)
+        assert "force=teams_now" in src, "briefs.run не предава натискането"
+        return "без натискане — чака; с Репорт — чете веднага"
+    check("Репорт чете Teams чатовете веднага, не по часовника", report_reads_chats_now)
+
 
 def test_server(proc, network):
     section("server/app.py — HTTP")

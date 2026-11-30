@@ -256,7 +256,7 @@ def ensure_briefs(db, fetch_docs=download_docs, base=None) -> dict:
 BRIEF_FIELDS = ("brief_key", "brief", "instructions", "instructions_source")
 
 
-def run() -> dict:
+def run(teams_now: bool = False) -> dict:
     """One pass: briefs for whatever is missing, saved without clobbering anything.
 
     Writing can take minutes, and the dashboard may change a task meanwhile (Done,
@@ -270,7 +270,7 @@ def run() -> dict:
     # Read the course pages (network, possibly minutes) BEFORE touching the saved list.
     page_tasks, page_res = page_tasks_for(work)
     res["pages"] = page_res
-    chat_tasks, res["teams"] = teams_tasks_for(work)
+    chat_tasks, res["teams"] = teams_tasks_for(work, force=teams_now)
     page_tasks += chat_tasks
     if res["written"] or res["stored"] or page_tasks:
         made = {t["id"]: t for t in work.get("tasks", []) if t.get("brief_key")}

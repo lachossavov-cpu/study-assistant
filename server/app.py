@@ -371,20 +371,22 @@ BRIEFS = {"state": "idle", "at": None, "result": None}
 BRIEFS_LOCK = threading.Lock()
 
 
-def _briefs_worker():
+def _briefs_worker(teams_now: bool = False):
     """Summaries and steps for new assignments (tools/briefs.py). After the Brightspace
-    check, never inside it: writing can take minutes, and the deadlines must not wait."""
+    check, never inside it: writing can take minutes, and the deadlines must not wait.
+    teams_now: Report or ↻ was pressed — read the Teams chats now, not on their 6-hour
+    clock. Only messages not read before are sent, so pressing often costs little."""
     import briefs                                     # noqa: PLC0415
     try:
         with BROWSER_LOCK:                            # it downloads through the same browser
-            res = briefs.run()
+            res = briefs.run(teams_now=teams_now)
     except Exception as e:                            # noqa: BLE001
         res = {"written": [], "stored": [], "failed": [{"title": "", "why": str(e)[:200]}]}
     with BRIEFS_LOCK:
         BRIEFS.update(state="done", at=datetime.now().isoformat(timespec="seconds"), result=res)
 
 
-def start_briefs() -> bool:
+def start_briefs(teams_now: bool = False) -> bool:
     import briefs                                     # noqa: PLC0415
     if not briefs.service_url():
         return False
@@ -392,7 +394,7 @@ def start_briefs() -> bool:
         if BRIEFS["state"] == "running":
             return False
         BRIEFS.update(state="running", at=datetime.now().isoformat(timespec="seconds"), result=None)
-    threading.Thread(target=_briefs_worker, daemon=True).start()
+    threading.Thread(target=_briefs_worker, args=(teams_now,), daemon=True).start()
     return True
 
 
@@ -402,7 +404,7 @@ def briefs_status():
         return dict(BRIEFS)
 
 
-def _autosync_worker(lang: str):
+def _autosync_worker(lang: str, deep: bool = False):
     import autosync                                   # noqa: PLC0415 - worker-only
     try:
         with BROWSER_LOCK:
@@ -410,7 +412,7 @@ def _autosync_worker(lang: str):
     except Exception as e:                            # noqa: BLE001 - never kill the thread
         res = {"ok": False, "reason": "crash", "message": str(e)[:300]}
     if res.get("ok"):
-        res["briefs"] = "started" if start_briefs() else None
+        res["briefs"] = "started" if start_briefs(teams_now=deep) else None
     # Brightspace unreachable from this profile? Then a Claude session driving the
     # user's own Chrome is the remaining way in — queue it rather than going quiet.
     if ai_on() and not res.get("ok") and res.get("reason") in (
@@ -510,14 +512,15 @@ def ensure_browser_async():
     return True
 
 
-def start_autosync(lang: str) -> bool:
-    """Kick off a check in the background. False if one is already running."""
+def start_autosync(lang: str, deep: bool = False) -> bool:
+    """Kick off a check in the background. False if one is already running.
+    deep: a person pressed Report or ↻ — check everything, Teams chats included."""
     with AUTOSYNC_LOCK:
         if AUTOSYNC["state"] == "running":
             return False
         AUTOSYNC.update(state="running",
                         at=datetime.now().isoformat(timespec="seconds"), result=None)
-    threading.Thread(target=_autosync_worker, args=(lang,), daemon=True).start()
+    threading.Thread(target=_autosync_worker, args=(lang, deep), daemon=True).start()
     return True
 
 
@@ -612,7 +615,7 @@ def request_sync(lang: str | None = Query(None), force: bool = Query(False),
         return {"teams": teams, "queued": queue_sync_for_claude(lang, why="disabled", trigger=trigger),
                 "already": False, "picked_up": False,
                 "autosync": "off", "freshness": fresh}
-    started = start_autosync(lang)
+    started = start_autosync(lang, deep=force)
     waiting = pending_of_kind("sync") if ai_on() else None
     return {"teams": teams, 
         "queued": waiting["id"] if waiting else None,
