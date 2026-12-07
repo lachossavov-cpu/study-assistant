@@ -125,7 +125,7 @@ def ui_flags() -> dict:
     personal dashboard keeps its own layout."""
     u = cfg().get("ui") or {}
     return {k: bool(u.get(k)) for k in ("english_only", "overdue_tab", "split_sources",
-                                        "group_undated")}
+                                        "group_undated", "month_window")}
 
 
 def resolve_lang(lang=None):
@@ -223,6 +223,8 @@ def task_view(t, lang, course_names=None, starts=None):
         "resit_covered": t.get("resit_covered"),
         # long past, or plainly from an earlier year/quarter: the collapsed "Older" group
         "old_homework": bool(t.get("old_homework")) or coursework_mod().older(t, starts),
+        # where it sits in the month view (beta ui.month_window)
+        "horizon": coursework_mod().horizon(t, starts=starts),
         "notes": t.get("notes", ""),
         "estimate_h": t.get("estimate_h"),
         "flags": t.get("flags", []),
@@ -262,6 +264,14 @@ def state(lang: str | None = Query(None)):
     starts = db.get("course_starts") or {}
     dated = [t for t in live if t.get("due") and tasks_mod.days_left(t) is not None
              and not coursework.covered(t, starts)]
+    if ui_flags()["month_window"]:
+        # The ring follows the month view: the NEXT deadline this month or next. Missed
+        # ones have their own tab; the ring once showed a November folder meant for
+        # another student instead of the exam coming up.
+        upcoming = [t for t in dated if coursework.horizon(t, starts=starts) == "now"]
+        missed = [t for t in dated if coursework.horizon(t, starts=starts) == "overdue"]
+        dated = [min(upcoming, key=lambda t: str(t.get("due")))] if upcoming else missed
+    _prev, first, end = coursework.month_window()
     nxt = max(dated, key=tasks_mod.score) if dated else None
     courses = followed_courses()
     names = {str(c["org_unit_id"]): c.get("name", "") for c in courses}
@@ -271,6 +281,7 @@ def state(lang: str | None = Query(None)):
         "course": " · ".join(c["name"] for c in courses if c.get("name")),
         "courses_count": len(courses),
         "ui": ui_flags(),
+        "window": {"from": first.isoformat(), "to": end.isoformat()},
         "assistant": {"name": assistant_name(), "onboarded": onboarded(),
                       "address": brief_mod.address(lang)},
         "features": {"ai": ai_on(), "teams": teams_on()},
@@ -791,12 +802,21 @@ async def speech_stream(name: str):
         global VOICE_TROUBLE
         buf = bytearray()
         complete = False
+        stats = {}
         try:
-            async for data in speak_mod.stream_synth(text, voice, rate):
+            async for data in speak_mod.stream_synth(text, voice, rate, stats=stats):
                 buf.extend(data)
                 yield data
-            complete = True
-            VOICE_TROUBLE = None
+            # A piece that could not be made is skipped so the voice goes on — but an
+            # answer with a hole in it must not be cached and replayed for ever.
+            complete = not stats.get("skipped")
+            if stats.get("skipped"):
+                VOICE_TROUBLE = {"why": f"{stats['skipped']} piece(s) skipped after retries — "
+                                        "the voice service kept refusing or went quiet",
+                                 "hint": "", "at": datetime.now().isoformat(timespec="seconds")}
+                print(f"[voice] {VOICE_TROUBLE['why']} ({VOICE_TROUBLE['at']})")
+            else:
+                VOICE_TROUBLE = None
         except (asyncio.CancelledError, ConnectionResetError):
             raise                      # the browser stopped listening; nothing is wrong
         except Exception as exc:
@@ -1573,6 +1593,22 @@ class FeedbackIn(BaseModel):
     may_quote: bool = False
 
 
+def diagnostics() -> str:
+    """One line a tester can send without knowing what it means: the version, the
+    system, and the voice's last trouble. "Reading does not work" told us nothing; the
+    why does (no internet, a voice library to update, a slow connection)."""
+    import platform                                   # noqa: PLC0415
+    try:
+        import edge_tts                               # noqa: PLC0415
+        et = getattr(edge_tts, "__version__", "?")
+    except Exception:                                 # noqa: BLE001
+        et = "missing"
+    vt = VOICE_TROUBLE or {}
+    voice = f"{vt.get('why', '')} ({vt.get('at', '')})" if vt else "no voice error since start"
+    return (f"app {running_version()} · {platform.system()} {platform.release()} · "
+            f"Python {platform.python_version()} · edge-tts {et} · voice: {voice}")
+
+
 @app.post("/api/feedback", status_code=201)
 def feedback(body: FeedbackIn):
     import urllib.parse                               # noqa: PLC0415
@@ -1598,6 +1634,7 @@ def feedback(body: FeedbackIn):
         "", "In one sentence (testimonial):", rec["quote"] or "-",
         "", f"Name: {rec['name'] or '-'}",
         f"May be quoted publicly: {'yes' if rec['may_quote'] else 'no'}",
+        "", "Technical (helps find bugs; nothing personal):", diagnostics(),
     ])
     fb = cfg().get("feedback", {})
     mailto = None

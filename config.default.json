@@ -61,7 +61,8 @@
     "english_only": true,
     "overdue_tab": true,
     "split_sources": true,
-    "group_undated": true
+    "group_undated": true,
+    "month_window": true
   },
   "briefs": {
     "_note": "The summary service (briefs-server/). Empty url = off.",

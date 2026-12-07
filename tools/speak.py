@@ -99,20 +99,30 @@ def chunks(text: str, size: int = CHUNK):
 
 PIECE = 300          # characters per piece synthesised on its own
 PARALLEL = 3         # pieces synthesised at the same time
-# Measured 30 Nov 2026: the service refused the same sentence for about a minute, then
-# took it. Three quick retries (0.8 s, 1.6 s) gave up inside that window.
-RETRIES = 5
+FIRST_PIECE = 110    # the first piece is short, so the voice starts quickly
+ROUNDS = 4           # tries per piece before it is given up (each try may race two voices)
 
 # a piece with nothing to say ("." or "—") makes the voice service answer "no audio"
 _SPEAKABLE = re.compile(r"\w")
 
+# How long to wait for SOUND, not for a whole piece. Measured 7 Dec 2026: a 300-character
+# piece normally takes 1.1 s, but the first one on a cold connection gave its first
+# audio after 6.1 s and finished after 16 s — and was fine. 0.1.8–0.2.0 cut every piece
+# that was not COMPLETE after 6 s, so a cold start or a slower network failed every try,
+# the error escaped and the stream broke off mid-sentence: 3 runs in 6 stopped half way.
+FIRST_AUDIO_S = 12   # the service has said nothing at all by now: it is not coming
+GAP_S = 10           # it went quiet in the middle of a piece
+HEDGE_S = 4          # the piece the listener is waiting for is this late: race a second try
 
-# A refusal takes about 3 s to arrive, and the refusals come in spells. So after one,
-# answers for the next quarter of an hour start on the fallback voice straight away.
+# The multilingual voices refuse in spells ("no audio received", 11 in 16 on 30 Nov 2026,
+# while the plain voice took 8 of 8). After a refusal, answers start on the plain voice
+# for a quarter of an hour.
 FALLBACK_FOR_S = 15 * 60
-# a 300-character piece takes about 1.5 s; one that is not done in this long is not coming
-PIECE_TIMEOUT_S = 6
 _REFUSED_AT = {}                    # voice -> time.monotonic() of its last refusal
+
+
+class _Quiet(Exception):
+    """The service went silent: no first audio, or a long gap inside a piece."""
 
 
 def _usable(voice: str) -> str:
@@ -126,70 +136,149 @@ def fallback_voice(voice: str) -> str:
     return voice.replace("MultilingualNeural", "Neural") if "MultilingualNeural" in voice else voice
 
 
-async def _piece(part, voice, rate, volume, pitch, sem, state=None):
-    """One piece, whole. Retried when the service answers with no audio, which it does
-    now and then under load; a real refusal (403) is raised at once.
+def _fatal(exc) -> bool:
+    """A refusal that waiting will not fix: Microsoft answering 403 means edge-tts needs
+    updating. Everything else (no audio, silence, a dropped connection) is worth a retry."""
+    return "403" in str(exc) and "Handshake" in type(exc).__name__
 
-    The multilingual voices are the ones that refuse: measured 30 Nov 2026,
-    AndrewMultilingual refused 11 of 16, plain Andrew 8 of 8 fine. Waiting it out cost
-    1+2+4 s per piece — 172 s for a long answer. So one refusal switches this whole answer
-    (`state`, shared by its pieces) to the same speaker without "Multilingual": a Dutch
-    name read a little worse beats a voice that stops.
-    """
+
+async def _attempt(part, voice, rate, volume, pitch) -> bytes:
+    """One try at one piece, judged by progress: there must be sound within
+    FIRST_AUDIO_S and never a silence longer than GAP_S."""
+    comm = edge_tts.Communicate(part, voice, rate=rate, volume=volume, pitch=pitch)
+    agen = comm.stream()
+    buf, limit = bytearray(), FIRST_AUDIO_S
+    try:
+        while True:
+            try:
+                msg = await asyncio.wait_for(agen.__anext__(), limit)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                raise _Quiet(f"no sound for {limit} s") from None
+            if msg["type"] == "audio":
+                buf.extend(msg["data"])
+                limit = GAP_S
+    finally:
+        try:
+            await agen.aclose()
+        except Exception:                                        # noqa: BLE001
+            pass
+    if not buf:
+        raise edge_tts.exceptions.NoAudioReceived("no audio received")
+    return bytes(buf)
+
+
+async def _race(part, voices, rate, volume, pitch, critical=lambda: True):
+    """Try the first voice. If it is refused, or it is still not done HEDGE_S seconds
+    after the listener came to need it (`critical()`), start the second voice too and
+    take whichever finishes first. Returns (bytes, voice) or raises the last error."""
+    import time                                          # noqa: PLC0415
+    first = asyncio.create_task(_attempt(part, voices[0], rate, volume, pitch))
+    running = {first: voices[0]}
+    errors = []
+    try:
+        if len(voices) > 1:
+            needed_since = None
+            while True:
+                done, _ = await asyncio.wait({first}, timeout=0.25)
+                if done and first.exception() is None:
+                    break                                # made it alone
+                now = time.monotonic()
+                if critical():
+                    needed_since = needed_since or now
+                if done or (needed_since and now - needed_since >= HEDGE_S):
+                    second = asyncio.create_task(_attempt(part, voices[1], rate, volume, pitch))
+                    running[second] = voices[1]
+                    break
+        while running:
+            done, _ = await asyncio.wait(set(running), return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                v = running.pop(t)
+                if t.exception() is None:
+                    return t.result(), v
+                errors.append((v, t.exception()))
+                if _fatal(t.exception()):
+                    raise t.exception()
+        v, e = errors[-1]
+        raise e
+    finally:
+        for t in running:
+            t.cancel()
+
+
+async def _piece(part, voice, rate, volume, pitch, sem, state=None, index=0):
+    """One piece, whole, or b"" if every try failed — never an exception for a passing
+    fault: one lost sentence is better than a voice that stops for good. A 403 (edge-tts
+    needs updating) is raised, because no retry fixes it."""
+    import time                                          # noqa: PLC0415
     state = state if state is not None else {}
     async with sem:
-        for attempt in range(RETRIES):
-            buf = bytearray()
+        for rnd in range(ROUNDS):
             v = state.get("voice") or voice
-            async def one():
-                comm = edge_tts.Communicate(part, v, rate=rate, volume=volume, pitch=pitch)
-                async for msg in comm.stream():
-                    if msg["type"] == "audio":
-                        buf.extend(msg["data"])
+            other = voice if v != voice else fallback_voice(voice)
+            voices = [v] + ([other] if other != v else [])
+            # Only the piece the listener is waiting for gets a second, racing try — and
+            # only once they are waiting for it: the rest are ahead of time anyway, and
+            # more connections at once make refusals likelier.
             try:
-                # a refusal does not always come back as one: some just hang
-                await asyncio.wait_for(one(), PIECE_TIMEOUT_S)
-                return bytes(buf)
-            except (edge_tts.exceptions.NoAudioReceived, asyncio.TimeoutError):
-                if attempt == RETRIES - 1:
-                    raise
-                if v != fallback_voice(voice):
-                    import time                          # noqa: PLC0415
+                data, used = await _race(part, voices, rate, volume, pitch,
+                                         lambda: state.get("next", 0) >= index)
+                if used != voice and "Multilingual" in voice:
                     _REFUSED_AT[voice] = time.monotonic()
-                    state["voice"] = fallback_voice(voice)   # straight away, no wait
-                    if attempt == 0:
-                        continue
-                elif fallback_voice(voice) != voice:
-                    # The plain voice refuses in spells too (seen: three in a row, then
-                    # fine). Go back and forth between the two rather than wait on one.
-                    state["voice"] = voice
-                await asyncio.sleep(2 ** attempt)          # 2, 4, 8 s after the first
+                    state["voice"] = used
+                return data
+            except Exception as e:                               # noqa: BLE001
+                if _fatal(e):
+                    raise
+                state["last_error"] = e
+                if "Multilingual" in v:
+                    _REFUSED_AT[voice] = time.monotonic()
+                    state["voice"] = fallback_voice(voice)
+                if rnd < ROUNDS - 1:
+                    await asyncio.sleep(1 + 2 * rnd)             # 1, 3, 5 s
+    state["skipped"] = state.get("skipped", 0) + 1
     return b""
 
 
-async def stream_synth(text, voice: str, rate: str, volume: str = "+0%", pitch: str = "+0Hz"):
+async def stream_synth(text, voice: str, rate: str, volume: str = "+0%", pitch: str = "+0Hz",
+                       stats=None):
     """Yield MP3 bytes, in order, fast enough that playback never runs dry.
 
-    The voice service no longer keeps up with speech. Measured on a real 1150-character
-    brief: 92 s of audio took 179 s to arrive (0.53x real time) with gaps of up to 14 s,
-    so the player kept catching up with it and the voice stuttered and broke off.
+    The text is cut into short pieces at sentence boundaries, and a few are synthesised
+    at once, ahead of where the listener is. Each piece is a complete set of MP3 frames,
+    so they play back to back as one stream. Pieces are yielded strictly in order; a
+    listener who stops cancels the rest.
 
-    So the text is cut into short pieces at sentence boundaries, and a few are
-    synthesised at once, ahead of where the listener is. Measured on the same brief:
-    first sound after 1.9 s instead of 5.2 s, and no silence at all while it plays.
-    Each piece is a complete set of MP3 frames, so they play back to back as one stream.
-
-    Pieces are yielded strictly in order; a listener who stops cancels the rest.
+    A piece that cannot be made is skipped, not fatal — `stats["skipped"]` says how many,
+    so the caller does not cache an answer with a hole in it. Only when nothing at all
+    could be made is the last error raised, so the dashboard can say why.
     """
+    stats = stats if stats is not None else {}
     sem = asyncio.Semaphore(PARALLEL)
     parts = [p for p in chunks(text, PIECE) if _SPEAKABLE.search(p)]
-    state = {"voice": _usable(voice)}            # the voice this answer actually uses
-    tasks = [asyncio.create_task(_piece(p, voice, rate, volume, pitch, sem, state)) for p in parts]
+    # A piece is sent when it is whole, so the first one decides how long the silence is
+    # after pressing a button: measured 7 Dec 2026, a 230-character first piece arrived
+    # after 5.0 s. A short first piece — about one sentence — starts the voice sooner,
+    # and the longer ones behind it are made while it plays.
+    if parts and len(parts[0]) > FIRST_PIECE:
+        head = chunks(parts[0], FIRST_PIECE)
+        parts = [head[0], " ".join(head[1:])] + parts[1:] if len(head) > 1 else parts
+    state = {"voice": _usable(voice), "next": 0}
+    tasks = [asyncio.create_task(_piece(p, voice, rate, volume, pitch, sem, state, i))
+             for i, p in enumerate(parts)]
+    made = 0
     try:
-        for t in tasks:
+        for i, t in enumerate(tasks):
+            state["next"] = i
             data = await t
             if data:
+                made += 1
                 yield data
+        stats["skipped"] = state.get("skipped", 0)
+        stats["voice"] = state.get("voice")
+        if parts and not made:
+            raise state.get("last_error") or edge_tts.exceptions.NoAudioReceived("no audio received")
     finally:
         for t in tasks:
             t.cancel()

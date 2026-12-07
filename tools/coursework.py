@@ -127,6 +127,44 @@ def for_me(t, mine=None):
     return not for_other_language(t.get("title") or "", t.get("where") or "", mine)
 
 
+def month_window(now=None):
+    """(previous month's first day, this month's first day, last day of next month).
+
+    The beta shows one month ahead, the way people plan: in December, December and
+    January. Everything later, undated or old is one click away, not on the list.
+    "Recently missed" reaches back to the start of last month."""
+    from datetime import date, datetime, timedelta       # noqa: PLC0415
+    today = (now or datetime.now()).date()
+    first = today.replace(day=1)
+    nxt = (first + timedelta(days=32)).replace(day=1)              # next month
+    after = (nxt + timedelta(days=32)).replace(day=1)               # the month after that
+    prev = (first - timedelta(days=1)).replace(day=1)
+    return prev, first, after - timedelta(days=1)
+
+
+def horizon(t, now=None, starts=None):
+    """Where a task belongs in the month view:
+      now          due from today to the end of next month
+      overdue      missed, due since the start of last month
+      overdue_old  missed before that
+      later        due after next month
+      undated      no deadline
+      covered      a resit of something handed in, or old (see covered())"""
+    from datetime import date, datetime                  # noqa: PLC0415
+    if covered(t, starts, now):
+        return "covered"
+    due = str(t.get("due") or "")[:10]
+    try:
+        d = date.fromisoformat(due)
+    except ValueError:
+        return "undated"
+    prev, _first, end = month_window(now)
+    today = (now or datetime.now()).date()
+    if d < today:
+        return "overdue" if d >= prev else "overdue_old"
+    return "now" if d <= end else "later"
+
+
 def covered(t, starts=None, now=None):
     """Collapsed away on the dashboard: a resit of something already handed in, or
     homework long past. Real, but not "overdue" in the sense of something to do now."""

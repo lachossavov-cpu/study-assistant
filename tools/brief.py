@@ -49,6 +49,13 @@ STR = {
                         "what is already on the list.",
         "age_hours": "{n} hours ago", "age_hour": "an hour ago",
         "age_days": "{n} days ago", "age_now": "just now",
+        "m_count": "In {m1} and {m2} you have {n} {things} due.",
+        "m_none": "Nothing is due in {m1} and {m2}.",
+        "thing_1": "thing", "thing_n": "things",
+        "m_item": "{when}: {title}.",
+        "m_more": "And {n} more after that.",
+        "m_missed": "Missed lately, {n} in all: {names}. They are in the Overdue tab.",
+        "m_details": "To hear the details of one, open it and press Read.",
     },
     "bg": {
         "months": ["януари", "февруари", "март", "април", "май", "юни",
@@ -82,6 +89,13 @@ STR = {
                         "само каквото вече е в списъка.",
         "age_hours": "преди {n} часа", "age_hour": "преди час",
         "age_days": "преди {n} дни", "age_now": "току-що",
+        "m_count": "През {m1} и {m2} имаш {n} {things} със срок.",
+        "m_none": "Няма нищо със срок през {m1} и {m2}.",
+        "thing_1": "задача", "thing_n": "задачи",
+        "m_item": "{when}: {title}.",
+        "m_more": "И още {n} след това.",
+        "m_missed": "Изпуснати наскоро, общо {n}: {names}. Те са в раздела Изтекли.",
+        "m_details": "За подробностите на някоя я отвори и натисни Прочети.",
     },
 }
 
@@ -227,8 +241,18 @@ def live(db):
     and counting it made the report read out someone else's deadline."""
     import coursework                                    # noqa: PLC0415
     mine = coursework.my_language()
-    return [t for t in db["tasks"] if t.get("status") not in ("done", "dropped")
-            and coursework.for_me(t, mine)]
+    out, seen = [], set()
+    for t in db["tasks"]:
+        if t.get("status") in ("done", "dropped") or not coursework.for_me(t, mine):
+            continue
+        # The same thing found twice — on a course page and in a Teams post — has the same
+        # title and date: list it once ("Upload Block I assessment prerequisites" twice).
+        sig = (re.sub(r"\W+", " ", (t.get("title") or "").lower()).strip(), str(t.get("due") or "")[:10])
+        if sig[0] and sig in seen:
+            continue
+        seen.add(sig)
+        out.append(t)
+    return out
 
 
 _STARTS = {}
@@ -239,10 +263,33 @@ def _covered(t):
     return coursework.covered(t, _STARTS)
 
 
+def month_mode() -> bool:
+    """The beta's month view (config ui.month_window). The owner's dashboard has no `ui`
+    and keeps the full list and the long report."""
+    import paths                                         # noqa: PLC0415
+    return bool(((paths.read_config() or {}).get("ui") or {}).get("month_window"))
+
+
 def numbers(db):
     _STARTS.clear()
     _STARTS.update(db.get("course_starts") or {})
     ls = live(db)
+    if month_mode():
+        import coursework                                # noqa: PLC0415
+        h = {id(t): coursework.horizon(t, starts=_STARTS) for t in ls}
+        now_ = [t for t in ls if h[id(t)] == "now"]
+        missed = [t for t in ls if h[id(t)] == "overdue"]
+        return {
+            "open": len(now_),
+            "done": len([t for t in db["tasks"] if t.get("status") == "done"]),
+            "overdue": missed,
+            "urgent": [t for t in now_ if 0 <= (days_left(t) or 0) <= 3],
+            "week": [t for t in now_ if 0 <= (days_left(t) or 0) <= 7],
+            "undated": [],
+            "ranked": sorted(now_ + missed, key=score, reverse=True),
+            "window": sorted(now_, key=lambda t: str(t.get("due"))),
+            "later": len([t for t in ls if h[id(t)] in ("later", "undated")]),
+        }
     return {
         "open": len(ls),
         "done": len([t for t in db["tasks"] if t.get("status") == "done"]),
@@ -273,12 +320,46 @@ def open_line(n, lang) -> str:
                                         else " и ".join(bits)) if bits else "") + "."
 
 
+def build_month(db, n, now, lang) -> str:
+    """The month report: what is due this month and next, by date and title, and what was
+    missed lately. Short on purpose — the old one read "178 open tasks", every overdue
+    item with how many days late, then the same items again by priority. Details (the
+    summary and steps of one assignment) are read only from that assignment's card."""
+    import coursework                                    # noqa: PLC0415
+    s = S(lang)
+    _prev, first, end = coursework.month_window(now)
+    m1, m2 = s["months"][first.month - 1], s["months"][end.month - 1]
+    out = [f"{greeting(now, lang)}."]
+    win = n["window"]
+    out.append(s["m_count"].format(n=len(win), m1=m1, m2=m2,
+                                   things=s["thing_1"] if len(win) == 1 else s["thing_n"])
+               if win else s["m_none"].format(m1=m1, m2=m2))
+    stale = staleness_line(db, lang)
+    if stale:
+        out.append(stale)
+    for t in win[:MONTH_READ]:
+        out.append(s["m_item"].format(when=date_phrase(t, lang) or s["no_due"], title=t["title"]))
+    if len(win) > MONTH_READ:
+        out.append(s["m_more"].format(n=len(win) - MONTH_READ))
+    missed = sorted(n["overdue"], key=lambda t: str(t.get("due")), reverse=True)
+    if missed:
+        names = ", ".join(t["title"] for t in missed[:2])
+        out.append(s["m_missed"].format(n=len(missed), names=names))
+    out.append(s["m_details"])
+    return "\n\n".join(out)
+
+
+MONTH_READ = 6       # items read out by date; the rest is said as a number
+
+
 def build(now=None, lang=None) -> str:
     lang = lang or default_lang()
     s = S(lang)
     now = now or datetime.now()
     db = load()
     n = numbers(db)
+    if month_mode():
+        return build_month(db, n, now, lang)
     if not n["ranked"]:
         return s["none"].format(greet=greeting(now, lang))
 

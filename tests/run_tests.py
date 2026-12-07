@@ -595,6 +595,115 @@ def test_speak(network):
         return "един отказ → веднага обикновеният глас и за следващите 15 минути"
     check("отказ от многоезичния глас → същият говорител без Multilingual", voice_fallback)
 
+    def voice_progress_not_total():
+        """Бавно, но работещо парче НЕ се реже. 0.1.8–0.2.0 режеше всяко парче, недовършено
+        за 6 s; студеният старт дава първи звук след 6 s и свършва след 16 — и 3 от 6
+        пускания спираха по средата. Сега се мери напредъкът: има ли звук, има ли дупка."""
+        import speak
+        keep = (speak.edge_tts.Communicate, speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S)
+
+        class Slow:
+            def __init__(self, part, voice, **kw):
+                self.part = part
+
+            async def stream(self):
+                await speak.asyncio.sleep(0.25)              # slow first sound
+                for _ in range(6):                           # long piece, steady progress
+                    await speak.asyncio.sleep(0.2)
+                    yield {"type": "audio", "data": b"x"}
+        speak.edge_tts.Communicate = Slow
+        speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S = 0.6, 0.6, 5
+        try:
+            t0 = time.time()
+            out = speak.asyncio.run(speak._attempt("A long piece.", "v", "+0%", "+0%", "+0Hz"))
+            took = time.time() - t0
+        finally:
+            speak.edge_tts.Communicate, speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S = keep
+        eq(out, b"xxxxxx", "бавното парче: ")
+        assert took > 1.2, took                               # longer than any single limit
+        return f"{took:.1f} s общо при таван 0,6 s за тишина — не е отрязано"
+    check("бавно, но работещо парче не се реже (мери се напредъкът)", voice_progress_not_total)
+
+    def voice_skips_not_stops():
+        """Парче, което не става, се пропуска — гласът продължава със следващите, а
+        записът не се кешира (stats["skipped"]). Само ако нищо не стане, се вдига грешка."""
+        import speak
+        keep = (speak.edge_tts.Communicate, speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S,
+                speak.asyncio.sleep, speak.ROUNDS)
+        real_sleep = speak.asyncio.sleep
+
+        class Flaky:
+            def __init__(self, part, voice, **kw):
+                self.part = part
+
+            async def stream(self):
+                if "Broken" in self.part:
+                    raise speak.edge_tts.exceptions.NoAudioReceived("no audio")
+                await real_sleep(0.01)
+                yield {"type": "audio", "data": self.part[:6].encode()}
+
+        async def quick(_s):
+            await real_sleep(0)
+        speak.edge_tts.Communicate = Flaky
+        speak.asyncio.sleep, speak.ROUNDS = quick, 2
+        text = "First piece here. " * 18 + "\n\n" + "Broken piece. " * 22 + "\n\n" + "Last piece now. " * 18
+        stats = {}
+
+        async def collect(t, st):
+            return [d async for d in speak.stream_synth(t, "v", "+0%", stats=st)]
+        try:
+            out = speak.asyncio.run(collect(text, stats))
+            try:
+                speak.asyncio.run(collect("Broken piece. " * 5, {}))
+                all_failed = None
+            except Exception as e:                                # noqa: BLE001
+                all_failed = type(e).__name__
+        finally:
+            (speak.edge_tts.Communicate, speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S,
+             speak.asyncio.sleep, speak.ROUNDS) = keep
+        heard = b"".join(out).decode()
+        assert heard.startswith("First") and "Last p" in heard, heard[:80]   # it went on past the hole
+        pieces = speak.chunks(text, speak.PIECE)
+        broken = [x for x in pieces if "Broken" in x]
+        assert broken and any("Last" in x and "Broken" not in x for x in pieces), pieces
+        eq(stats.get("skipped"), len(broken), "пропуснати: ")
+        eq(all_failed, "NoAudioReceived", "когато нищо не стане: ")
+        return "средното парче пропуснато, гласът стига до края; пълният провал се казва"
+    check("провалено парче не спира гласа", voice_skips_not_stops)
+
+    def voice_races_when_late():
+        """Парчето, което слушателят чака, закъснява → тръгва и вторият глас, печели
+        по-бързият. Пристъп на откази става пауза от секунди, не 15."""
+        import speak
+        keep = (speak.edge_tts.Communicate, speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S)
+        started = []
+
+        class Hangs:
+            def __init__(self, part, voice, **kw):
+                self.voice = voice
+                started.append(voice)
+
+            async def stream(self):
+                if "Multilingual" in self.voice:
+                    await speak.asyncio.sleep(30)            # says nothing
+                yield {"type": "audio", "data": b"ok"}
+        speak.edge_tts.Communicate = Hangs
+        speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S = 20, 20, 0.3
+        speak._REFUSED_AT.clear()
+        try:
+            t0 = time.time()
+            out = speak.asyncio.run(speak._piece("Hi there.", "en-US-AndrewMultilingualNeural", "+0%", "+0%",
+                                                 "+0Hz", speak.asyncio.Semaphore(1), {"next": 0}, 0))
+            took = time.time() - t0
+        finally:
+            speak.edge_tts.Communicate, speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S = keep
+            speak._REFUSED_AT.clear()
+        eq(out, b"ok")
+        eq(started, ["en-US-AndrewMultilingualNeural", "en-US-AndrewNeural"], "опити: ")
+        assert took < 2, f"{took:.1f} s"
+        return f"вторият глас спечели за {took:.1f} s, вместо да се чака мълчащият"
+    check("закъснялото парче се надпреварва с другия глас", voice_races_when_late)
+
     if not network:
         skip("edge-tts произвежда валиден MP3", "--no-network")
         return
@@ -827,8 +936,12 @@ def test_shared_copy():
         def beta_layout():
             _, st = call("/api/state")
             eq(st["ui"], {"english_only": True, "overdue_tab": True, "split_sources": True,
-                          "group_undated": True},
+                          "group_undated": True, "month_window": True},
                "ui в бетата: ")
+            # the month view: every task has its place, and the window is given
+            assert all(t.get("horizon") in ("now", "overdue", "overdue_old", "later", "undated", "covered")
+                       for t in st["tasks"]), [t.get("horizon") for t in st["tasks"]]
+            assert st["window"]["from"] < st["window"]["to"], st["window"]
             _, st = call("/api/state?lang=bg")
             eq(st["lang"], "en", "бетата прие ?lang=bg: ")
             _, langs = call("/api/languages")
@@ -1056,6 +1169,17 @@ def test_multi_course():
         assert out.returncode == 0, out.stderr.strip().splitlines()[:4]
         return f"{len(js) // 1024} KB JavaScript без синтактични грешки"
     check("JavaScript-ът на таблото се разчита (node --check)", dashboard_script_parses)
+
+    def card_read_says_details():
+        """Подробностите (резюме и стъпки) се четат само от бутона Read на картата;
+        месечният изглед подрежда по `horizon` от сървъра."""
+        page = (ROOT / "server" / "static" / "index.html").read_text(encoding="utf-8")
+        fn = page[page.index("function speakTask"):]
+        fn = fn[:fn.index("\n}\n")]
+        assert "t.instructions" in fn, "Read не чете подробното описание"
+        assert "byHorizon('now')" in page and "byHorizon('overdue')" in page, "месечният изглед"
+        return "Read чете instructions; Active/Overdue идват от horizon"
+    check("Read на картата чете подробностите; месечният изглед е по horizon", card_read_says_details)
 
     def english_dashboard_strings():
         page = (ROOT / "server" / "static" / "index.html").read_text(encoding="utf-8")
@@ -1762,6 +1886,64 @@ def test_multi_course():
         eq(sorted(t["id"] for t in db["tasks"]), ["b", "c", "d"], "останали: ")
         return "старото заглавие изчезва; пипнатото и ръчното остават; непълно четене не маха нищо"
     check("остарели задачи от четенето се махат само след пълно четене", prune_only_after_full_reading)
+
+    def month_window_places():
+        """Месец напред: в декември се виждат декември и януари; по-късното, без срок и
+        старото е на едно цъкване; изпуснатото — от началото на миналия месец."""
+        import coursework
+        from datetime import datetime
+        now = datetime(2026, 12, 7, 9, 0)
+        prev, first, end = coursework.month_window(now)
+        eq((prev.isoformat(), first.isoformat(), end.isoformat()), ("2026-11-01", "2026-12-01", "2027-01-31"))
+        eq(coursework.month_window(datetime(2026, 12, 31))[2].isoformat(), "2027-01-31")
+        eq(coursework.month_window(datetime(2027, 1, 15))[2].isoformat(), "2027-02-28")
+        eq(coursework.month_window(datetime(2026, 11, 30))[2].isoformat(), "2026-12-31")
+        cases = {"2026-12-14T23:59": "now", "2027-01-31T10:00": "now", "2027-02-01T10:00": "later",
+                 "2026-11-27T23:59": "overdue", "2026-10-02T09:00": "overdue_old", None: "undated"}
+        for due, want in cases.items():
+            eq(coursework.horizon({"title": "x", "due": due}, now), want, f"{due}: ")
+        eq(coursework.horizon({"title": "1920. IR 1 hand in", "due": None}, now), "covered")
+        return "декември+януари; февруари е „по-късно“; ноември е „изпуснато скоро“"
+    check("месечният прозорец слага всяка задача на мястото ѝ", month_window_places)
+
+    def month_report_is_short():
+        """Месечният репорт: колко има, по дата и заглавие, скоро изпуснатото — без
+        „66 days late“, без „144 без срок“ и без подробности (те са на картата)."""
+        import brief as brief_mod
+        import coursework
+        from datetime import datetime
+        now = datetime(2026, 12, 7, 9, 0)
+        keep = (brief_mod.month_mode, brief_mod.load, coursework.month_window, coursework.my_language,
+                coursework.horizon)
+        real_window, real_horizon = coursework.month_window, coursework.horizon
+        tasks = [{"id": f"t{i}", "title": f"Thing {i}", "status": "todo", "due": f"2026-12-{10 + i:02d}T10:00",
+                  "instructions": "SECRET DETAIL"} for i in range(9)]
+        tasks += [{"id": "old", "title": "Group Report - Sit", "status": "todo", "due": "2026-10-02T09:00"},
+                  {"id": "miss", "title": "Deberes para el 27 de noviembre", "status": "todo", "due": "2026-11-27T23:59"},
+                  {"id": "far", "title": "Start work placement", "status": "todo", "due": "2027-08-30T09:00"},
+                  {"id": "none", "title": "Arrange insurance", "status": "todo"},
+                  {"id": "dup", "title": "Thing 0", "status": "todo", "due": "2026-12-10T23:00"}]
+        brief_mod.month_mode = lambda: True
+        brief_mod.load = lambda: {"tasks": tasks, "last_sync": now.isoformat()}
+        coursework.month_window = lambda now_=None: real_window(now)        # a fixed "today"
+        coursework.horizon = lambda t, now_=None, starts=None: real_horizon(t, now, starts)
+        coursework.my_language = lambda: ""
+        try:
+            n = brief_mod.numbers({"tasks": tasks})
+            text = brief_mod.build(now=now, lang="en")
+        finally:
+            (brief_mod.month_mode, brief_mod.load, coursework.month_window, coursework.my_language,
+             coursework.horizon) = keep
+        eq(n["open"], 9, "в прозореца (дубликатът веднъж): ")
+        eq([t["id"] for t in n["overdue"]], ["miss"], "изпуснати скоро: ")
+        assert "In December and January you have 9 things due." in text, text
+        assert text.count("Thing ") == brief_mod.MONTH_READ, text
+        assert "And 3 more after that." in text, text
+        assert "Deberes para el 27 de noviembre" in text and "Group Report - Sit" not in text, text
+        for bad in ("SECRET DETAIL", "days late", "no announced deadline", "Start work placement"):
+            assert bad not in text, f"репортът казва: {bad}"
+        return f"{len(text)} знака: брой, {brief_mod.MONTH_READ} по дата, изпуснатото, без подробности"
+    check("месечният репорт е кратък и без подробности", month_report_is_short)
 
 
 def test_server(proc, network):

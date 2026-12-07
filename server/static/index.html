@@ -83,6 +83,8 @@
 
   .iconbtn { flex: 0 0 auto; align-self: center; padding: 6px 10px; font-size: 13px;
              letter-spacing: 0; min-width: 38px; }
+  .window-note { font-size: 10px; letter-spacing: .18em; text-transform: uppercase;
+    color: var(--cyan-dim); margin: 2px 2px 10px; }
   .field { display: flex; flex-direction: column; gap: 5px; font-size: 10px;
            letter-spacing: .16em; color: var(--muted); text-transform: uppercase; }
   .field input, .field textarea, .field select {
@@ -522,7 +524,7 @@ const I18N = {
     synced: 'SYNCED', neverSynced: 'NEVER SYNCED',
     noDeadline: 'NO DEADLINE', noUpcoming: 'No upcoming deadlines',
     day: 'DAY', days: 'DAYS', hour: 'HOUR', hours: 'HOURS', minutes: 'MINUTES',
-    dayLate: 'DAY OVERDUE', daysLate: 'DAYS OVERDUE',
+    dayLate: 'DAY OVERDUE', daysLate: 'DAYS OVERDUE', hourLate: 'HOUR OVERDUE', hoursLate: 'HOURS OVERDUE',
     chipNone: 'no deadline', chipToday: 'TODAY', chipTomorrow: 'tomorrow',
     chipIn: (d) => `in ${d} d`, chipLate: (d) => `${d} d overdue`,
     handIn: 'You hand in', reqs: 'Requirements', materials: 'Materials',
@@ -626,6 +628,10 @@ const I18N = {
     openBs: '↗ Open in Brightspace', briefDocs: 'Assignment documents',
     noBriefFound: 'No brief was found next to this folder in Brightspace — open it there to read what is asked.',
     noDeadlineGroup: (n) => `No deadline (${n})`,
+    windowNote: (a, b) => `Due in ${a} and ${b}`,
+    emptyWindow: 'Nothing due this month or next.',
+    restGroup: (n) => `Later, no date, or older (${n})`,
+    olderOverdueGroup: (n) => `Missed earlier (${n})`,
     resitGroup: (n) => `Resits — only if you need them (${n})`,
     olderGroup: (n) => `Older homework and tasks (${n})`,
     syncNewItems: (n, t) => `${n} new from Brightspace: ${t}`,
@@ -659,7 +665,7 @@ const I18N = {
     synced: 'СИНХР.', neverSynced: 'БЕЗ СИНХРОНИЗАЦИЯ',
     noDeadline: 'НЯМА СРОК', noUpcoming: 'Няма предстоящи срокове',
     day: 'ДЕН', days: 'ДНИ', hour: 'ЧАС', hours: 'ЧАСА', minutes: 'МИНУТИ',
-    dayLate: 'ДЕН ПРОСРОЧЕНА', daysLate: 'ДНИ ПРОСРОЧЕНА',
+    dayLate: 'ДЕН ПРОСРОЧЕНА', daysLate: 'ДНИ ПРОСРОЧЕНА', hourLate: 'ЧАС ПРОСРОЧЕНА', hoursLate: 'ЧАСА ПРОСРОЧЕНА',
     chipNone: 'без срок', chipToday: 'ДНЕС', chipTomorrow: 'утре',
     chipIn: (d) => `след ${d} д`, chipLate: (d) => `просрочена ${d} д`,
     handIn: 'Предава се', reqs: 'Изисквания', materials: 'Материали',
@@ -763,6 +769,10 @@ const I18N = {
     openBs: '↗ Отвори в Brightspace', briefDocs: 'Документи към заданието',
     noBriefFound: 'До тази папка в Brightspace не е намерено задание — отвори я там, за да видиш какво се иска.',
     noDeadlineGroup: (n) => `Без срок (${n})`,
+    windowNote: (a, b) => `Срок през ${a} и ${b}`,
+    emptyWindow: 'Нищо със срок този и следващия месец.',
+    restGroup: (n) => `По-късно, без дата или по-старо (${n})`,
+    olderOverdueGroup: (n) => `Изпуснати по-рано (${n})`,
     resitGroup: (n) => `Поправки — само ако ти трябват (${n})`,
     olderGroup: (n) => `По-стари домашни и задачи (${n})`,
     syncNewItems: (n, t) => `${n} нови от Brightspace: ${t}`,
@@ -855,7 +865,9 @@ function paintCountdown() {
   const days = ms / 86400000;
 
   let n, label;
-  if (ms < 0)            { n = Math.ceil(-days); label = n === 1 ? T('dayLate') : T('daysLate'); }
+  // a few hours past is not "1 day overdue" — the card next to it says TODAY
+  if (ms < 0 && -ms < 86400e3) { n = Math.max(1, Math.floor(-ms / 3600e3)); label = n === 1 ? T('hourLate') : T('hoursLate'); }
+  else if (ms < 0)       { n = Math.ceil(-days); label = n === 1 ? T('dayLate') : T('daysLate'); }
   else if (days >= 2)    { n = Math.ceil(days);  label = n === 1 ? T('day') : T('days'); }
   else if (ms >= 3600e3) { n = Math.floor(ms / 3600e3); label = n === 1 ? T('hour') : T('hours'); }
   else                   { n = Math.max(0, Math.floor(ms / 60e3)); label = T('minutes'); }
@@ -937,10 +949,19 @@ const isOverdue = t => t.days_left !== null && t.days_left !== undefined && t.da
    attempt is exactly when it matters. */
 const covered = t => !!(ui().group_undated && (t.resit_covered || t.old_homework));
 function coveredRows() { return (STATE.tasks || []).filter(covered); }
-function overdueRows() { return (STATE.tasks || []).filter(t => isOverdue(t) && !covered(t)); }
+/* The month view (beta ui.month_window): Active holds what is due from today to the end
+   of next month, and nothing else; the server decides each task's place (`horizon`), so
+   the list, the counters, the ring and the spoken report always agree. */
+const monthView = () => !!ui().month_window;
+const byHorizon = (...h) => (STATE.tasks || []).filter(t => h.includes(t.horizon));
+function overdueRows() {
+  if (monthView()) return byHorizon('overdue');
+  return (STATE.tasks || []).filter(t => isOverdue(t) && !covered(t));
+}
 /* With the Overdue tab on, an overdue task lives there and only there — otherwise it
    sits at the top of Active and buries what can still be done on time. */
 function activeRows() {
+  if (monthView()) return byHorizon('now');
   const rows = (STATE.tasks || []).filter(t => !covered(t));
   return ui().overdue_tab ? rows.filter(t => !isOverdue(t)) : rows;
 }
@@ -1090,7 +1111,9 @@ function renderTasks(focusId) {
   const box = $('tasks');
   const done = VIEW === 'done', overdue = VIEW === 'overdue';
   const rows = done ? (STATE.done || []) : overdue ? overdueRows() : activeRows();
-  if (!rows.length && !(VIEW === 'active' && coveredRows().length)) {
+  const hidden = monthView() ? (overdue ? byHorizon('overdue_old')
+    : VIEW === 'active' ? byHorizon('later', 'undated', 'covered') : []) : [];
+  if (!rows.length && !hidden.length && !(VIEW === 'active' && coveredRows().length)) {
     box.innerHTML = `<div class="empty">${done ? T('noneDone') : overdue ? T('noneOverdue') : T('empty')}</div>`;
     return;
   }
@@ -1152,6 +1175,22 @@ function renderTasks(focusId) {
       </div>
     </div>`;
   };
+  if (monthView() && (VIEW === 'active' || overdue)) {
+    const w = STATE.window || {};
+    const mon = iso => iso ? new Date(iso + 'T12:00').toLocaleDateString(T('locale'), { month: 'long' }) : '';
+    const head = VIEW === 'active' && w.from
+      ? `<div class="window-note">${esc(T('windowNote')(mon(w.from), mon(w.to)))}</div>` : '';
+    const byDue = (a, b) => String(a.due || '9999').localeCompare(String(b.due || '9999'));
+    const key = overdue ? 'overdue_old' : 'rest';
+    const label = overdue ? T('olderOverdueGroup')(hidden.length) : T('restGroup')(hidden.length);
+    box.innerHTML = head
+      + (rows.length ? rows.slice().sort(byDue).map(card).join('')
+                     : `<div class="empty">${overdue ? T('noneOverdue') : T('emptyWindow')}</div>`)
+      + (hidden.length ? `<details class="undated" data-group="${key}" ${openGroups[key] ? 'open' : ''}>
+           <summary>${label}</summary>${hidden.slice().sort(byDue).map(card).join('')}</details>` : '');
+    box.querySelectorAll('details.undated').forEach(det =>
+      det.addEventListener('toggle', () => { openGroups[det.dataset.group] = det.open; }));
+  } else
   // Folders with no deadline at all (old years, info folders) go to a closed group at the
   // bottom, so the list opens on what is actually due.
   if (VIEW === 'active' && ui().group_undated) {
@@ -1220,10 +1259,14 @@ function speakTask(t, btn) {
   if (t.days_left !== null) parts.push(
     t.days_left < 0 ? T('overdueBy')(-t.days_left) :
     t.days_left === 0 ? T('dueToday') : T('daysLeft')(t.days_left));
-  if (t.description) parts.push(t.description);
+  // The detailed description — summary and steps — is read here and only here: the
+  // report gives dates and titles, and a person opens the one they want to hear about.
+  if (t.instructions) parts.push(t.instructions.replace(/\n+/g, '\n'));
+  else if (t.description) parts.push(t.description);
+  if (t.instructions && t.description && t.description.length < 400) parts.push(t.description);
   (t.deliverables || []).forEach(d => parts.push(T('handIn') + ': ' + d));
   (t.requirements || []).forEach(r => parts.push(r));
-  say(parts.join(' '), { btn, key: 'task:' + t.id });
+  say(parts.join('\n\n'), { btn, key: 'task:' + t.id });
 }
 
 /* ------------------------------------------------ log + speech out */
