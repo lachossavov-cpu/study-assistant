@@ -64,6 +64,10 @@ def _merge(base: dict, mine: dict) -> dict:
     return out
 
 
+# Defaults of earlier versions that handed-out copies must not keep (see tools/speak.py).
+RETIRED_VOICES = ("en-US-AndrewMultilingualNeural",)
+
+
 def read_config() -> dict:
     """The config to act on.
 
@@ -83,7 +87,14 @@ def read_config() -> dict:
     except (OSError, json.JSONDecodeError):
         return mine
     defaults.pop("_note", None)
-    return _merge(defaults, mine)
+    merged = _merge(defaults, mine)
+    # The voice was copied into config.json on first run; nobody chose it (there is no
+    # setting for it). A default that turned out bad has to be replaceable.
+    for lang, entry in (merged.get("languages") or {}).items():
+        if isinstance(entry, dict) and entry.get("voice") in RETIRED_VOICES:
+            new = ((defaults.get("languages") or {}).get(lang) or {}).get("voice")
+            entry["voice"] = new or entry["voice"]
+    return merged
 
 
 def write_config(cfg: dict):

@@ -125,7 +125,7 @@ def ui_flags() -> dict:
     personal dashboard keeps its own layout."""
     u = cfg().get("ui") or {}
     return {k: bool(u.get(k)) for k in ("english_only", "overdue_tab", "split_sources",
-                                        "group_undated", "month_window")}
+                                        "group_undated", "month_window", "no_mic")}
 
 
 def resolve_lang(lang=None):
@@ -701,8 +701,11 @@ class SpeakIn(BaseModel):
     rate: str | None = None
 
 
-# text waiting to be streamed, by cache key — filled by /api/speak, drained by /api/speech
+# What was asked to be read out, by cache key — filled by /api/speak. An address handed out
+# stays good: it used to be good for ONE request, and pressing Read, Stop, Read gave a
+# 404 every time (8 of 8, 9 Dec 2026) — "reading sometimes works and sometimes not".
 SPEECH_JOBS: dict[str, tuple[str, str, str]] = {}
+SPEECH_JOBS_KEPT = 300
 
 # last synthesis failure, so the dashboard can say WHY instead of "Voice failed"
 VOICE_TROUBLE: dict | None = None
@@ -781,58 +784,149 @@ async def speak(body: SpeakIn):
         return {"url": f"/audio/{out.name}", "text": text, "voice": voice,
                 "lang": lang, "cached": True}
 
+    SPEECH_JOBS.pop(key, None)                 # re-insert, so the oldest is dropped first
     SPEECH_JOBS[key] = (clean, voice, rate)
+    while len(SPEECH_JOBS) > SPEECH_JOBS_KEPT:
+        SPEECH_JOBS.pop(next(iter(SPEECH_JOBS)))
     return {"url": f"/api/speech/{key}.mp3", "text": text, "voice": voice,
             "lang": lang, "cached": False}
 
 
-@app.get("/api/speech/{name}")
-async def speech_stream(name: str):
-    key = name[:-4] if name.endswith(".mp3") else name
-    job = SPEECH_JOBS.get(key)
-    if not job:
-        # already streamed once and cached, or an id we never issued
-        done = AUDIO / f"{key}.mp3"
-        if done.is_file():
-            return FileResponse(done, media_type="audio/mpeg")
-        raise HTTPException(404, "no such speech job")
-    text, voice, rate = job
+SPEECH_LINGER_S = 15     # go on making the sound this long after the last listener left
+SPEECH_LIVE: dict[str, "Speech"] = {}
 
-    async def gen():
+
+class Speech:
+    """One text being turned into sound, apart from whoever is listening to it.
+
+    The synthesis used to live inside the HTTP response, so it belonged to one request:
+    stop listening and it was thrown away, ask again and there was nothing to give. Now
+    it runs on its own and keeps what it has made. Every listener reads from the
+    beginning, so Stop and Read again starts at once with what is already there.
+    """
+
+    def __init__(self, key, text, voice, rate):
+        self.key, self.text, self.voice, self.rate = key, text, voice, rate
+        self.parts: list[bytes] = []
+        self.done = False
+        self.listeners = 0
+        self.news = asyncio.Event()             # replaced each time something happens
+        # a new text matters more than one nobody is listening to any more
+        for other in list(SPEECH_LIVE.values()):
+            other.drop_if_alone()
+        SPEECH_LIVE[key] = self
+        self.task = asyncio.get_running_loop().create_task(self._make())
+
+    def _tell(self):
+        was, self.news = self.news, asyncio.Event()
+        was.set()
+
+    async def _make(self):
         global VOICE_TROUBLE
-        buf = bytearray()
-        complete = False
         stats = {}
         try:
-            async for data in speak_mod.stream_synth(text, voice, rate, stats=stats):
-                buf.extend(data)
-                yield data
-            # A piece that could not be made is skipped so the voice goes on — but an
-            # answer with a hole in it must not be cached and replayed for ever.
-            complete = not stats.get("skipped")
+            async for data in speak_mod.stream_synth(self.text, self.voice, self.rate, stats=stats):
+                self.parts.append(data)
+                self._tell()
             if stats.get("skipped"):
+                # A piece that could not be made is skipped so the voice goes on — but an
+                # answer with a hole in it must not be cached and replayed for ever.
                 VOICE_TROUBLE = {"why": f"{stats['skipped']} piece(s) skipped after retries — "
                                         "the voice service kept refusing or went quiet",
                                  "hint": "", "at": datetime.now().isoformat(timespec="seconds")}
                 print(f"[voice] {VOICE_TROUBLE['why']} ({VOICE_TROUBLE['at']})")
             else:
                 VOICE_TROUBLE = None
-        except (asyncio.CancelledError, ConnectionResetError):
-            raise                      # the browser stopped listening; nothing is wrong
-        except Exception as exc:
+                self._keep()
+        except asyncio.CancelledError:
+            pass                                # nobody is listening; nothing is wrong
+        except Exception as exc:                # noqa: BLE001 - reported, not fatal
             VOICE_TROUBLE = {**describe_voice_error(exc),
                              "at": datetime.now().isoformat(timespec="seconds")}
             print(f"[voice] {VOICE_TROUBLE['why']} {VOICE_TROUBLE['hint']}")
-            raise
         finally:
-            # Only a finished stream may be cached. Writing a cut-off one meant the next
-            # play served the stub for ever, and the voice looked like it cut itself off.
-            if complete and buf:
-                try:
-                    (AUDIO / f"{key}.mp3").write_bytes(bytes(buf))
-                except OSError:
-                    pass
-            SPEECH_JOBS.pop(key, None)
+            self.done = True
+            if SPEECH_LIVE.get(self.key) is self:
+                del SPEECH_LIVE[self.key]
+            self._tell()
+
+    def _keep(self):
+        """Only a finished answer is cached, and it appears under its name whole: a
+        half-written file would be served as the complete one."""
+        if not self.parts:
+            return
+        out = AUDIO / f"{self.key}.mp3"
+        tmp = out.with_suffix(".part")
+        try:
+            tmp.write_bytes(b"".join(self.parts))
+            os.replace(tmp, out)
+        except OSError:
+            pass
+
+    def leave(self):
+        self.listeners -= 1
+        if self.listeners > 0 or self.done:
+            return
+        # someone is listening to something else: free the voice service for that now
+        busy = any(o.listeners > 0 for o in SPEECH_LIVE.values() if o is not self)
+        asyncio.get_running_loop().call_later(0 if busy else SPEECH_LINGER_S, self.drop_if_alone)
+
+    def drop_if_alone(self):
+        if self.listeners <= 0 and not self.done:
+            # off the list at once: whoever asks in the meantime must start a new one, not
+            # join this one and get the half that was made
+            if SPEECH_LIVE.get(self.key) is self:
+                del SPEECH_LIVE[self.key]
+            self.task.cancel()
+
+
+def wants_whole_file(agent: str) -> bool:
+    """Safari, and every browser on an iPhone, plays only audio it can ask for in ranges —
+    a sound still being made has no length and no ranges, and is refused in silence. Give
+    those the finished file: a few seconds later, but it plays."""
+    return "AppleWebKit" in agent and not re.search(r"Chrome/|Chromium/|Edg/", agent)
+
+
+@app.get("/api/speech/{name}")
+async def speech_stream(name: str, request: Request):
+    key = name[:-4] if name.endswith(".mp3") else name
+    if not re.fullmatch(r"[0-9a-f]{16}", key):
+        raise HTTPException(404, "no such speech job")
+    ready = AUDIO / f"{key}.mp3"
+    if ready.is_file():
+        return FileResponse(ready, media_type="audio/mpeg")
+    live = SPEECH_LIVE.get(key)
+    if live is None:
+        job = SPEECH_JOBS.get(key)
+        if not job:
+            raise HTTPException(404, "no such speech job")
+        live = Speech(key, *job)
+    live.listeners += 1
+
+    # Answer only when there is something to hear. Promising audio and then breaking the
+    # connection is what the page used to get when the voice service refused.
+    whole = wants_whole_file(request.headers.get("user-agent", ""))
+    while not live.done and (whole or not live.parts):
+        await live.news.wait()
+    if not live.parts:
+        live.leave()
+        raise HTTPException(503, (VOICE_TROUBLE or {}).get("why") or "the voice gave no sound")
+    if whole and ready.is_file():
+        live.leave()
+        return FileResponse(ready, media_type="audio/mpeg")
+
+    async def gen():
+        sent = 0
+        try:
+            while True:
+                while sent < len(live.parts):
+                    sent += 1
+                    yield live.parts[sent - 1]
+                if live.done:
+                    return
+                await live.news.wait()
+        finally:
+            live.leave()
 
     return StreamingResponse(gen(), media_type="audio/mpeg",
                              headers={"Cache-Control": "no-store"})

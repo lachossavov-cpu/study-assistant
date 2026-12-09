@@ -100,6 +100,7 @@ def chunks(text: str, size: int = CHUNK):
 PIECE = 300          # characters per piece synthesised on its own
 PARALLEL = 3         # pieces synthesised at the same time
 FIRST_PIECE = 110    # the first piece is short, so the voice starts quickly
+SECOND_PIECE = 180   # and the second is ready before the first has been heard
 ROUNDS = 4           # tries per piece before it is given up (each try may race two voices)
 
 # a piece with nothing to say ("." or "—") makes the voice service answer "no audio"
@@ -114,9 +115,12 @@ FIRST_AUDIO_S = 12   # the service has said nothing at all by now: it is not com
 GAP_S = 10           # it went quiet in the middle of a piece
 HEDGE_S = 4          # the piece the listener is waiting for is this late: race a second try
 
-# The multilingual voices refuse in spells ("no audio received", 11 in 16 on 30 Nov 2026,
-# while the plain voice took 8 of 8). After a refusal, answers start on the plain voice
-# for a quarter of an hour.
+# It is the VOICE that is overloaded, not the service. Measured 9 Dec 2026, one sentence:
+# both Andrews refused half the time or took 8-18 s, while Brian, Guy, Christopher, Eric,
+# Roger, Steffan, Ryan, Thomas and Borislav answered 45 of 45 in 1-2.5 s. Until then the
+# spare for Andrew was the other Andrew — the same queue. So the spare is another speaker,
+# and after a refusal answers start on it for a quarter of an hour.
+SPARE = ("en-US-BrianNeural", "en-US-ChristopherNeural")
 FALLBACK_FOR_S = 15 * 60
 _REFUSED_AT = {}                    # voice -> time.monotonic() of its last refusal
 
@@ -132,8 +136,11 @@ def _usable(voice: str) -> str:
 
 
 def fallback_voice(voice: str) -> str:
-    """en-US-AndrewMultilingualNeural → en-US-AndrewNeural; any other voice stays."""
-    return voice.replace("MultilingualNeural", "Neural") if "MultilingualNeural" in voice else voice
+    """The voice to use when this one will not answer. English only: there is no second
+    male Bulgarian voice, and that one has not been seen to refuse."""
+    if not voice.startswith("en-"):
+        return voice
+    return SPARE[1] if voice == SPARE[0] else SPARE[0]
 
 
 def _fatal(exc) -> bool:
@@ -224,7 +231,7 @@ async def _piece(part, voice, rate, volume, pitch, sem, state=None, index=0):
             try:
                 data, used = await _race(part, voices, rate, volume, pitch,
                                          lambda: state.get("next", 0) >= index)
-                if used != voice and "Multilingual" in voice:
+                if used != voice:
                     _REFUSED_AT[voice] = time.monotonic()
                     state["voice"] = used
                 return data
@@ -232,9 +239,9 @@ async def _piece(part, voice, rate, volume, pitch, sem, state=None, index=0):
                 if _fatal(e):
                     raise
                 state["last_error"] = e
-                if "Multilingual" in v:
+                if v == voice and other != v:
                     _REFUSED_AT[voice] = time.monotonic()
-                    state["voice"] = fallback_voice(voice)
+                    state["voice"] = other
                 if rnd < ROUNDS - 1:
                     await asyncio.sleep(1 + 2 * rnd)             # 1, 3, 5 s
     state["skipped"] = state.get("skipped", 0) + 1
@@ -261,9 +268,11 @@ async def stream_synth(text, voice: str, rate: str, volume: str = "+0%", pitch: 
     # after pressing a button: measured 7 Dec 2026, a 230-character first piece arrived
     # after 5.0 s. A short first piece — about one sentence — starts the voice sooner,
     # and the longer ones behind it are made while it plays.
-    if parts and len(parts[0]) > FIRST_PIECE:
-        head = chunks(parts[0], FIRST_PIECE)
-        parts = [head[0], " ".join(head[1:])] + parts[1:] if len(head) > 1 else parts
+    for at, size in enumerate((FIRST_PIECE, SECOND_PIECE)):
+        if at < len(parts) and len(parts[at]) > size:
+            head = chunks(parts[at], size)
+            if len(head) > 1:
+                parts[at:at + 1] = [head[0], " ".join(head[1:])]
     state = {"voice": _usable(voice), "next": 0}
     tasks = [asyncio.create_task(_piece(p, voice, rate, volume, pitch, sem, state, i))
              for i, p in enumerate(parts)]

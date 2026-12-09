@@ -25,7 +25,7 @@
   "languages": {
     "en": {
       "label": "English",
-      "voice": "en-US-AndrewMultilingualNeural",
+      "voice": "en-US-BrianNeural",
       "recognition": "en-US",
       "address": ""
     },
@@ -60,9 +60,10 @@
     "_note": "Beta layout. Not in the owner's config.json, so the personal dashboard keeps its own.",
     "english_only": true,
     "overdue_tab": true,
-    "split_sources": true,
+    "split_sources": false,
     "group_undated": true,
-    "month_window": true
+    "month_window": true,
+    "no_mic": true
   },
   "briefs": {
     "_note": "The summary service (briefs-server/). Empty url = off.",

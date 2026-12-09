@@ -408,7 +408,7 @@
     </div>
 
     <div class="controls">
-      <button class="mic" id="mic"></button>
+      <button class="mic" id="mic" hidden></button>
       <button id="report"></button>
       <button id="refresh">↻</button>
       <button id="tap" class="tap" hidden></button>
@@ -556,6 +556,8 @@ const I18N = {
       + 'To drop a question instead, press Cancel.',
     cancelPending: 'Cancel the oldest',
     updated: (id, s) => `Updated: ${id} → ${s}`,
+    localVoice: 'The online voice is not answering — reading with this computer’s own voice.',
+    localRest: 'The online voice stopped — this computer’s own voice is finishing it.',
     noAnswer: 'Server did not answer.', voiceFail: 'Voice failed: ',
     syncing: 'Checking Brightspace for anything new…',
     syncFresh: 'Brightspace was checked recently — nothing to re-check.',
@@ -638,9 +640,9 @@ const I18N = {
     pagesDone: (n, c) => `Read the course pages of ${c}: ${n} thing${n === 1 ? '' : 's'} to do added.`,
     pagesFailed: (c, why) => `Could not read the course pages of ${c}: ${why}`,
     pagesLeft: n => `Still reading your courses: ${n} more part${n === 1 ? '' : 's'} (pages and documents) at the next check.`,
-    teamsDone: n => `Read your Teams channels and chats: ${n} thing${n === 1 ? '' : 's'} to do added.`,
+    teamsPostsDone: n => `Read your Teams channels and chats: ${n} thing${n === 1 ? '' : 's'} to do added.`,
     spokenFound: (n, t) => `I also found ${n} new thing${n === 1 ? '' : 's'} to do in your course pages and Teams: ${t}.`,
-    teamsFailed: why => `Could not read your Teams chats: ${why}`,
+    teamsPostsFailed: why => `Could not read your Teams chats: ${why}`,
     syncSubmitted: (t) => `Handed in on Brightspace, so marked done: ${t}`,
     briefsWriting: 'Writing summaries and steps for new assignments…',
     briefsDone: (n) => `Summaries and steps ready for ${n} assignment${n === 1 ? '' : 's'}.`,
@@ -697,6 +699,8 @@ const I18N = {
       + 'Ако искаш да зарежеш въпроса, натисни Отказ.',
     cancelPending: 'Откажи най-стария',
     updated: (id, s) => `Обновено: ${id} → ${s}`,
+    localVoice: 'Онлайн гласът не отговаря — чета със собствения глас на компютъра.',
+    localRest: 'Онлайн гласът спря — довършвам със собствения глас на компютъра.',
     noAnswer: 'Сървърът не отговори.', voiceFail: 'Гласът не тръгна: ',
     syncing: 'Проверявам Brightspace за нови неща…',
     syncFresh: 'Brightspace е проверяван скоро — няма какво да се проверява.',
@@ -779,9 +783,9 @@ const I18N = {
     pagesDone: (n, c) => `Прочетох страниците на ${c}: добавени ${n} неща за правене.`,
     pagesFailed: (c, why) => `Не успях да прочета страниците на ${c}: ${why}`,
     pagesLeft: n => `Още чета курсовете: остават ${n} части (страници и документи) за следващата проверка.`,
-    teamsDone: n => `Прочетох каналите и чатовете в Teams: добавени ${n} неща за правене.`,
+    teamsPostsDone: n => `Прочетох каналите и чатовете в Teams: добавени ${n} неща за правене.`,
     spokenFound: (n, t) => `Намерих и ${n} нови неща за правене в страниците на курса и в Teams: ${t}.`,
-    teamsFailed: why => `Не успях да прочета чатовете в Teams: ${why}`,
+    teamsPostsFailed: why => `Не успях да прочета чатовете в Teams: ${why}`,
     syncSubmitted: (t) => `Предадено в Brightspace, затова е отбелязано като готово: ${t}`,
     briefsWriting: 'Пиша описания и стъпки за новите задания…',
     briefsDone: (n) => `Описания и стъпки са готови за ${n} задания.`,
@@ -844,6 +848,7 @@ async function setLang(code) {
 
 /* ------------------------------------------------ clock + countdown */
 function tick() {
+  watchSpeech();
   $('clock').textContent = new Date().toLocaleTimeString('en-GB', { hour12: false });
   paintCountdown();
   renderWaiting();          // so the "waiting 2m 14s" counter actually moves
@@ -966,6 +971,15 @@ function activeRows() {
   return ui().overdue_tab ? rows.filter(t => !isOverdue(t)) : rows;
 }
 
+/* The Teams calendar is empty for most people here (classes are not put in it), and an
+   empty section at the top was only in the way. What Teams posts say is on the list
+   itself, labelled Teams. The timetable gets a tab when there is something in it. */
+function hasTimetable() {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  return !!(STATE && (STATE.features || {}).teams
+    && (STATE.schedule || []).some(e => new Date(e.end || e.start) >= today));
+}
+
 function applyTabs() {
   const u = ui(), split = !!u.split_sources;
   const teams = !!(STATE && (STATE.features || {}).teams);
@@ -974,9 +988,13 @@ function applyTabs() {
   if (split) {
     if (SOURCE === 'teams') VIEW = 'sched';
     else if (VIEW === 'sched') VIEW = 'active';
-  } else if (!teams && VIEW === 'sched') VIEW = 'active';
+  } else {
+    SOURCE = 'bs';
+    if (!hasTimetable() && VIEW === 'sched') VIEW = 'active';
+  }
 
   $('sources').hidden = !split;
+  $('mic').hidden = !STATE || !!u.no_mic;      // not shown before it is known
   $('src-bs').textContent = T('srcBrightspace');
   $('src-teams').textContent = teams ? T('srcTeams') : T('srcTeamsOff');
   $('src-teams').classList.toggle('off', !teams);
@@ -986,7 +1004,7 @@ function applyTabs() {
   const bsTabs = !split || SOURCE === 'bs';
   for (const id of ['tab-active', 'tab-done', 'tab-news']) $(id).hidden = !bsTabs;
   $('tab-overdue').hidden = !bsTabs || !u.overdue_tab;
-  $('tab-sched').hidden = split ? SOURCE !== 'teams' : !teams;
+  $('tab-sched').hidden = split ? SOURCE !== 'teams' : !hasTimetable();
 
   const over = STATE && u.overdue_tab ? overdueRows().length : 0;
   $('tab-active').textContent = T('tabActive');
@@ -1109,6 +1127,10 @@ function renderTasks(focusId) {
   if (VIEW === 'news') return renderNews();
   if (VIEW === 'sched') return renderSchedule();
   const box = $('tasks');
+  // The page refreshes itself every two minutes and after every check. Remember which
+  // cards are open: the one being read used to fold shut in the middle of a sentence.
+  const wasOpen = new Set([...box.querySelectorAll('.task.open')].map(e => e.dataset.id));
+  const scrolled = box.scrollTop;
   const done = VIEW === 'done', overdue = VIEW === 'overdue';
   const rows = done ? (STATE.done || []) : overdue ? overdueRows() : activeRows();
   const hidden = monthView() ? (overdue ? byHorizon('overdue_old')
@@ -1153,7 +1175,7 @@ function renderTasks(focusId) {
           : ai ? `<div class="brief-missing">${T('briefMissing')}</div>` : ''}
         ${subs ? `<h4>${T('submittedLabel')}</h4>${subs}` : ''}
         ${links ? `<h4>${T(ai ? 'materials' : 'briefDocs')}</h4><ul>${links}</ul>` : ''}
-        ${!ai && !links && !t.description ? `<div class="brief-missing">${T('noBriefFound')}</div>` : ''}
+        ${!ai && !links && !t.description && !t.instructions ? `<div class="brief-missing">${T('noBriefFound')}</div>` : ''}
         ${list(T('handIn'), t.deliverables)}
         ${list(T('reqs'), t.requirements)}
         <h4>${T('files')}</h4>
@@ -1239,12 +1261,19 @@ function renderTasks(focusId) {
     }));
   });
 
+  if (wasOpen.size) {
+    box.querySelectorAll('.task').forEach(el => {
+      if (wasOpen.has(el.dataset.id)) { el.classList.add('open'); renderFiles(el.dataset.id); }
+    });
+    box.scrollTop = scrolled;
+  }
+
   // the refresh rebuilt every button — re-attach the one that is currently speaking,
   // otherwise it silently reverts to "Read" while the audio keeps playing
   if (speech.key && speech.key.startsWith('task:')) {
     const b = box.querySelector(
       `.task[data-id="${CSS.escape(speech.key.slice(5))}"] button[data-act="speak"]`);
-    if (b) { speech.btn = b; markBtn(b, $('player').paused ? 'busy' : 'playing'); }
+    if (b) { speech.btn = b; markBtn(b, speech.playing ? 'playing' : 'busy'); }
   }
 
   if (focusId) {
@@ -1332,7 +1361,8 @@ async function loadHistory() {
    Before this, the first synthesis took several seconds with no feedback anywhere, so
    people pressed again — and the second press restarted the audio from zero. That is
    the "it starts and then stops". */
-const speech = { seq: 0, ctrl: null, btn: null, key: null };
+const speech = { seq: 0, ctrl: null, btn: null, key: null, playing: false,
+                 local: false, text: '' };
 
 /* Chrome only lets a page start audio while it still holds a user gesture, and that
    permission expires after a few seconds. Synthesising a fresh brief takes four to
@@ -1352,6 +1382,7 @@ function unlockAudio() {
   if (r && r.then) {
     r.then(() => {
       audioUnlocked = true;
+      if (p.src !== SILENT_WAV) return;         // a real one has taken over already
       p.pause();
       p.removeAttribute('src');
       p.load();
@@ -1378,8 +1409,66 @@ function stopSpeech() {
   speech.seq++;
   if (speech.ctrl) { try { speech.ctrl.abort(); } catch (e) {} speech.ctrl = null; }
   $('player').pause();
+  if (window.speechSynthesis) speechSynthesis.cancel();
+  speechOver();
+}
+
+/* The computer's own voice, for when the online one will not answer.
+   The good voices come from a free Microsoft service that refuses, stalls or is blocked
+   on some networks — so "Read" worked for one person and not the next, and worked at
+   noon and not at night. A plainer voice that always reads beats a good one that
+   sometimes does. It starts if nothing is heard in time, and it also finishes what the
+   online voice left half said, from the start of the sentence it had reached. */
+const LOCAL_AFTER_MS = 7000;      // the online voice normally starts within 2-3 s
+const STALL_TICKS = 5;            // seconds of silence in the middle: it is not coming
+const CHARS_PER_S = 15.5;         // how fast the online voices read
+
+function localVoice() {
+  if (!window.speechSynthesis) return null;
+  const mine = speechSynthesis.getVoices().filter(v =>
+    v.localService && v.lang.toLowerCase().startsWith(LANG));
+  return mine.find(v => /david|mark|daniel|alex|aaron|arthur|ivan/i.test(v.name)) || mine[0] || null;
+}
+if (window.speechSynthesis) speechSynthesis.getVoices();      // makes Chrome load the list
+
+function sentencesFrom(text, second) {
+  const clean = text.replace(/[*_#`]+/g, '').replace(/https?:\/\/\S+/g, '');
+  // short utterances: Chrome goes silent in the middle of long ones
+  const all = (clean.match(/[^.!?\n]+[.!?]*\s*/g) || [clean]).filter(x => /[\p{L}\p{N}]/u.test(x));
+  if (!second) return all;
+  let at = 0, i = 0;
+  const heard = second * CHARS_PER_S;
+  while (i < all.length - 1 && at + all[i].length <= heard) at += all[i++].length;
+  return all.slice(i);
+}
+
+/* Returns false if this computer has no voice for the language. */
+function speakLocally(text, second, seq) {
+  const voice = localVoice();
+  if (!voice) return false;
+  const p = $('player');
+  p.pause();
+  const rest = sentencesFrom(text, second);
+  if (!rest.length) return false;
+  speechSynthesis.cancel();
+  speech.playing = true; speech.local = true;
+  markBtn(speech.btn, 'playing');
+  log('me', T(second ? 'localRest' : 'localVoice'));
+  speech.lines = rest.map((line, i) => {       // kept: Chrome drops the ones nobody holds
+    const u = new SpeechSynthesisUtterance(line.trim());
+    u.voice = voice; u.lang = voice.lang; u.rate = 1.05; u.volume = p.muted ? 0 : 1;
+    if (i === rest.length - 1) u.onend = u.onerror = () => {
+      if (seq === speech.seq) speechOver();
+    };
+    speechSynthesis.speak(u);
+    return u;
+  });
+  return true;
+}
+
+function speechOver() {
   markBtn(speech.btn, null);
-  speech.btn = null; speech.key = null;
+  speech.btn = null; speech.key = null; speech.playing = false; speech.local = false;
 }
 
 async function say(text, { btn = null, key = null } = {}) {
@@ -1387,38 +1476,59 @@ async function say(text, { btn = null, key = null } = {}) {
   stopSpeech();
   const seq = ++speech.seq;
   const ctrl = new AbortController();
-  speech.btn = btn; speech.key = key; speech.ctrl = ctrl;
+  speech.btn = btn; speech.key = key; speech.ctrl = ctrl; speech.text = text;
   markBtn(btn, 'busy');
-  try {
+  const start = async () => {
     const r = await fetch('/api/speak', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, lang: LANG }), signal: ctrl.signal
     });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const j = await r.json();
-    if (seq !== speech.seq) return;                          // superseded while waiting
-    const p = $('player');
-    p.src = j.url;
+    if (seq !== speech.seq || speech.local) return;          // superseded while waiting
+    $('player').src = j.url;
+    await $('player').play();
+  };
+  try {
     try {
-      await p.play();
+      // One failure is often a passing one (the voice service refuses in spells), and a
+      // person who pressed Read should not have to find out that pressing again helps.
+      const online = (async () => {
+        try { await start(); }
+        catch (err) {
+          if (seq !== speech.seq || ['AbortError', 'NotAllowedError'].includes(err && err.name)) throw err;
+          await new Promise(done => setTimeout(done, 700));
+          if (seq !== speech.seq || speech.local) return;
+          await start();
+        }
+      })();
+      online.catch(() => {});                  // may still fail after the local voice took over
+      const late = new Promise(done => setTimeout(done, LOCAL_AFTER_MS, 'late'));
+      if (await Promise.race([online, late]) === 'late') {
+        if (seq !== speech.seq) return;
+        if (speakLocally(text, 0, seq)) return;
+        await online;                          // no voice of its own: keep waiting
+      }
     } catch (err) {
       if (err && err.name === 'NotAllowedError') {
         // the MP3 is loaded and ready; it just needs a fresh click to start
         showTap(true);
-        markBtn(btn, null);
+        markBtn(speech.btn, null);
         speech.btn = null; speech.key = null;
         return;
       }
       throw err;
     }
     if (seq !== speech.seq) return;
+    speech.playing = true;
     showTap(false);
-    markBtn(btn, 'playing');
+    markBtn(speech.btn, 'playing');      // the list may have been redrawn while waiting
   } catch (e) {
     if (e.name === 'AbortError' || seq !== speech.seq) return;
+    if (speakLocally(text, 0, seq)) { reportVoiceTrouble(); return; }   // read on, and say why
     log('err', T('voiceFail') + e.message);
     reportVoiceTrouble();
-    markBtn(btn, null);
+    markBtn(speech.btn, null);
     speech.btn = null; speech.key = null;
   } finally {
     if (speech.ctrl === ctrl) speech.ctrl = null;
@@ -1441,14 +1551,31 @@ async function reportVoiceTrouble() {
 }
 
 $('player').addEventListener('error', () => {
-  // a stream that dies mid-play never reaches say()'s catch
-  if (speech.key) reportVoiceTrouble();
+  // A sound that dies mid-play never reaches say()'s catch. Let go of the button too:
+  // left marked as playing, the next press only "stopped" it and nothing was heard.
+  if (!speech.playing || speech.local) return;
+  if (speakLocally(speech.text, $('player').currentTime, speech.seq)) return;
+  speechOver();
+  reportVoiceTrouble();
 });
 
-$('player').addEventListener('ended', () => {
-  markBtn(speech.btn, null);
-  speech.btn = null; speech.key = null;
-});
+/* Is the sound actually moving? Asked every second, by looking — not by waiting to be
+   told: a player was seen standing still at 15 s of 25 with no event of any kind, the
+   button saying "Stop" over silence. Counted in ticks, so a computer waking from sleep
+   does not look like five silent seconds. */
+let heardAt = -1, stuckTicks = 0;
+function watchSpeech() {
+  const p = $('player');
+  if (!speech.playing || speech.local || p.paused || p.currentTime !== heardAt) {
+    heardAt = p.currentTime; stuckTicks = 0;
+    return;
+  }
+  if (++stuckTicks < STALL_TICKS) return;
+  stuckTicks = 0;
+  speakLocally(speech.text, p.currentTime, speech.seq);
+}
+
+$('player').addEventListener('ended', () => { if (!speech.local) speechOver(); });
 
 /* ------------------------------------------------ ask Claude, from here
    Hearing the report and then having to leave the app to ask about it is the
@@ -1972,7 +2099,7 @@ function initMic() {
 }
 
 function toggleMic() {
-  if (!recog) return;
+  if (!recog || ui().no_mic) return;
   if (listening) { recog.stop(); return; }
   $('player').pause();
   listening = true;
@@ -2080,7 +2207,7 @@ async function followTeams() {
         else log('err', T('teamsFailed')(r.message || r.reason || '?'));
         return;
       }
-      log('me', T('teamsDone')(r.count || 0));
+      if (r.count || ui().split_sources) log('me', T('teamsDone')(r.count || 0));
       await load();
       return;
     }
@@ -2111,8 +2238,8 @@ async function followBriefs(speakChanges) {
         (f.course || '?') + (f.part ? ' / ' + f.part : ''), f.why || '?')));
       if (pg.left) log('me', T('pagesLeft')(pg.left));
       const tm = r.teams || {};
-      if ((tm.added || []).length) log('me', T('teamsDone')(tm.added.length));
-      if (tm.failed) log('err', T('teamsFailed')(tm.failed));
+      if ((tm.added || []).length) log('me', T('teamsPostsDone')(tm.added.length));
+      if (tm.failed) log('err', T('teamsPostsFailed')(tm.failed));
       if (((pg.added || []).length || (tm.added || []).length) && !n) await load();
       // Report was pressed: what the pages and the Teams chats turned up is said out
       // loud too, after the report — that is the whole point of checking everything.

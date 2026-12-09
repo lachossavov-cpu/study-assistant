@@ -562,7 +562,9 @@ def test_speak(network):
 
     def voice_fallback():
         import speak
-        eq(speak.fallback_voice("en-US-AndrewMultilingualNeural"), "en-US-AndrewNeural")
+        # the spare is another speaker: the other Andrew stood in the same overloaded queue
+        eq(speak.fallback_voice("en-US-AndrewMultilingualNeural"), "en-US-BrianNeural")
+        eq(speak.fallback_voice("en-US-BrianNeural"), "en-US-ChristopherNeural")
         eq(speak.fallback_voice("bg-BG-BorislavNeural"), "bg-BG-BorislavNeural")
         calls = []
 
@@ -588,12 +590,12 @@ def test_speak(network):
         finally:
             speak.edge_tts.Communicate, speak.asyncio.sleep = keep, keep_sleep
         eq(out, b"mp3")
-        eq(calls, ["en-US-AndrewMultilingualNeural", "en-US-AndrewNeural"], "опити: ")
-        eq(speak._usable("en-US-AndrewMultilingualNeural"), "en-US-AndrewNeural", "следващият отговор: ")
+        eq(calls, ["en-US-AndrewMultilingualNeural", "en-US-BrianNeural"], "опити: ")
+        eq(speak._usable("en-US-AndrewMultilingualNeural"), "en-US-BrianNeural", "следващият отговор: ")
         speak._REFUSED_AT.clear()
         eq(speak._usable("en-US-AndrewMultilingualNeural"), "en-US-AndrewMultilingualNeural")
-        return "един отказ → веднага обикновеният глас и за следващите 15 минути"
-    check("отказ от многоезичния глас → същият говорител без Multilingual", voice_fallback)
+        return "един отказ → веднага друг говорител и за следващите 15 минути"
+    check("отказ от гласа → друг говорител, не същата опашка", voice_fallback)
 
     def voice_progress_not_total():
         """Бавно, но работещо парче НЕ се реже. 0.1.8–0.2.0 режеше всяко парче, недовършено
@@ -699,7 +701,7 @@ def test_speak(network):
             speak.edge_tts.Communicate, speak.FIRST_AUDIO_S, speak.GAP_S, speak.HEDGE_S = keep
             speak._REFUSED_AT.clear()
         eq(out, b"ok")
-        eq(started, ["en-US-AndrewMultilingualNeural", "en-US-AndrewNeural"], "опити: ")
+        eq(started, ["en-US-AndrewMultilingualNeural", "en-US-BrianNeural"], "опити: ")
         assert took < 2, f"{took:.1f} s"
         return f"вторият глас спечели за {took:.1f} s, вместо да се чака мълчащият"
     check("закъснялото парче се надпреварва с другия глас", voice_races_when_late)
@@ -779,6 +781,13 @@ def req(path, method="GET", body=None, timeout=90):
             return resp.status, (json.loads(raw) if "json" in ct else raw), ct
     except urllib.error.HTTPError as e:
         return e.code, e.read(), e.headers.get("content-type", "")
+
+
+def free_port_for_speech() -> int:
+    import socket
+    with socket.socket() as k:
+        k.bind(("127.0.0.1", 0))
+        return k.getsockname()[1]
 
 
 def start_server():
@@ -935,8 +944,9 @@ def test_shared_copy():
 
         def beta_layout():
             _, st = call("/api/state")
-            eq(st["ui"], {"english_only": True, "overdue_tab": True, "split_sources": True,
-                          "group_undated": True, "month_window": True},
+            # 9 Dec 2026: no Teams section (it was empty) and no Speak button
+            eq(st["ui"], {"english_only": True, "overdue_tab": True, "split_sources": False,
+                          "group_undated": True, "month_window": True, "no_mic": True},
                "ui в бетата: ")
             # the month view: every task has its place, and the window is given
             assert all(t.get("horizon") in ("now", "overdue", "overdue_old", "later", "undated", "covered")
@@ -962,6 +972,11 @@ def test_shared_copy():
             cf.write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
             _, st = call("/api/state")
             eq(st["ui"]["overdue_tab"], True, "стар config не получи новия превключвател: ")
+            # The voice was copied in on first run and nobody chose it; that one is overloaded
+            c["languages"] = {"en": {"label": "English", "voice": "en-US-AndrewMultilingualNeural"}}
+            cf.write_text(json.dumps(c, ensure_ascii=False), encoding="utf-8")
+            _, langs = call("/api/languages")
+            eq(langs["available"][0]["voice"], "en-US-BrianNeural", "старото копие остана с претоварения глас: ")
             eq(st["assistant"]["name"], "Kept", "собственият избор на човека: ")
             call("/api/setup", "POST", {"name": "Friday"})
             after = json.loads(cf.read_text(encoding="utf-8"))
@@ -1180,6 +1195,108 @@ def test_multi_course():
         assert "byHorizon('now')" in page and "byHorizon('overdue')" in page, "месечният изглед"
         return "Read чете instructions; Active/Overdue идват от horizon"
     check("Read на картата чете подробностите; месечният изглед е по horizon", card_read_says_details)
+
+    def read_stop_read():
+        """Read, спри, пак Read. До 0.3.0 второто натискане даваше 404 всеки път (8 от 8 в
+        истинска страница): звукът беше за ЕДНА заявка. „Понякога чете, понякога не“.
+        Истински сървър, с бавен фалшив синтез — без мрежа и без Microsoft."""
+        script = TMP / "speech_server.py"
+        home = TMP / "speech_home"
+        (home / "data").mkdir(parents=True, exist_ok=True)
+        (home / "data" / "tasks.json").write_text('{"tasks": []}', encoding="utf-8")
+        (home / "config.json").write_text((ROOT / "config.default.json").read_text(encoding="utf-8"),
+                                          encoding="utf-8")
+        port = free_port_for_speech()
+        script.write_text(f"""
+import asyncio, sys
+sys.path.insert(0, {str(ROOT / 'server')!r})
+import app as A
+made = []
+async def slow(text, voice, rate, volume='+0%', pitch='+0Hz', stats=None):
+    made.append(text)
+    if 'refused' in text:
+        raise RuntimeError('no audio')
+    for i in range(8):
+        await asyncio.sleep(0.25)
+        yield bytes([65 + i]) * 1000
+A.speak_mod.stream_synth = slow
+@A.app.get('/made')
+def how_many():
+    return {{'made': made}}
+import uvicorn
+uvicorn.run(A.app, host='127.0.0.1', port={port}, log_level='error')
+""", encoding="utf-8")
+        env = dict(os.environ, ASSISTANT_HOME=str(home), AVANS_NO_AUTOSYNC="1", PYTHONIOENCODING="utf-8")
+        log = open(TMP / "speech_server.log", "w", encoding="utf-8")
+        proc = subprocess.Popen([sys.executable, str(script)], env=env, stdout=log, stderr=subprocess.STDOUT)
+        import http.client
+
+        def ask(text):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            c.request("POST", "/api/speak", json.dumps({"text": text}), {"Content-Type": "application/json"})
+            return json.loads(c.getresponse().read())["url"]
+
+        def listen(url, agent="Mozilla/5.0 AppleWebKit/537.36 Chrome/153 Safari/537.36", **more):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+            c.request("GET", url, headers={"User-Agent": agent, **more})
+            return c, c.getresponse()
+        whole = b"".join(bytes([65 + i]) * 1000 for i in range(8))
+        try:
+            for _ in range(100):
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c.request("GET", "/made")
+                    c.getresponse().read()
+                    break
+                except OSError:
+                    time.sleep(0.2)
+            url = ask("a card")
+            c, r = listen(url)
+            eq(r.read(1500)[:1], b"A", "първо натискане: ")
+            c.close()                                    # Stop
+            eq(ask("a card"), url, "същият адрес: ")      # Read again, at once
+            time.sleep(0.5)                              # ...after the server saw us leave
+            c, r = listen(url)
+            eq(r.status, 200, "второ натискане: ")
+            eq(r.read(), whole, "цялото, от началото: ")
+            c, r = listen(url)
+            eq((r.status, r.read()), (200, whole), "трето, от кеша: ")
+            c, r = listen("/made")
+            eq(json.loads(r.read())["made"], ["a card"], "синтезирано веднъж: ")
+            # A browser that can only play in ranges gets the finished file
+            u2 = ask("for a phone")
+            c, r = listen(u2, "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 Version/19 Safari/604.1",
+                          Range="bytes=0-1")
+            eq((r.status, r.read()), (206, b"AA"), "Safari, диапазон: ")
+            # Nothing could be made: say so, instead of promising audio and hanging up
+            c, r = listen(ask("refused"))
+            eq(r.status, 503, "отказ: ")
+            r.read()
+            c, r = listen("/api/speech/..%5C..%5Cconfig.mp3")
+            eq(r.status, 404, "чужд път: ")
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+            log.close()
+        return "спри и пак Read: звук от началото, синтезиран веднъж; Safari и отказът също"
+    check("Read, спри, пак Read — винаги има звук", read_stop_read)
+
+    def page_keeps_what_you_hear():
+        """Опресняването на всеки 2 минути затваряше картата, докато се чете; бутонът
+        Speak и празната секция Teams ги няма в бетата."""
+        page = (ROOT / "server" / "static" / "index.html").read_text(encoding="utf-8")
+        assert "wasOpen" in page and "speech.playing" in page
+        # the guarantee: no sound in time, a failure, or a stop half way → the computer's own voice
+        assert page.count("speakLocally(") >= 5 and "LOCAL_AFTER_MS" in page, "собственият глас"
+        assert "watchSpeech();" in page, "никой не гледа дали звукът върви"
+        js = page[page.index("const STR"):] if "const STR" in page else page
+        import re as _re
+        for lang_block in _re.split(r"\n  bg: \{", js)[:2]:
+            keys = _re.findall(r"^    (teams\w+):", lang_block.split("\n};")[0], _re.M)
+            dup = {k for k in keys if keys.count(k) > 1}
+            assert not dup, f"две съобщения с едно име — второто скрива първото: {dup}"
+        return "отворената карта остава отворена; няма съобщения с повторено име"
+    check("опресняването не прекъсва слушането", page_keeps_what_you_hear)
 
     def english_dashboard_strings():
         page = (ROOT / "server" / "static" / "index.html").read_text(encoding="utf-8")
